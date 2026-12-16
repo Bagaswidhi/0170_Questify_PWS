@@ -1,4 +1,4 @@
-## 4. Progress Mingguan (Weekly Progress)
+## Progress Mingguan (Weekly Progress)
 
 Berikut adalah linimasa perancangan dan pengembangan proyek **Questify** yang direkonstruksi berdasarkan tahapan penyusunan dokumen SRS serta riwayat *git commit* repositori:
 
