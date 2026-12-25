@@ -1,68 +1,84 @@
 const bcrypt = require('bcryptjs');
 const pool = require('../src/config/db');
 
+const ADMIN_NIP_DEFAULT = '198501012010011001';
+
 async function seed() {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    const hashedAdminPass = await bcrypt.hash('admin123', 10);
-    const hashedDosenPass = await bcrypt.hash('dosen123', 10);
-    const hashedMhsPass = await bcrypt.hash('mhs123', 10);
+    let adminNip = ADMIN_NIP_DEFAULT;
 
-    // 1. Seed Admin (TU)
-    await client.query(
-      `INSERT INTO akun (id_akun, id_tu, email, password, role)
-       VALUES (1, 1, 'admin@questify.ac.id', $1, 'ADMIN')
-       ON CONFLICT (id_akun) DO NOTHING`,
-      [hashedAdminPass]
-    );
-    await client.query(
-      `INSERT INTO tu (id_tu, id_akun, nip, nama_tu)
-       VALUES (1, 1, '198501012010011001', 'Staf Tata Usaha IBD')
-       ON CONFLICT (id_tu) DO NOTHING`
-    );
+    const daftarSeed = [
+      {
+        email: 'admin@questify.ac.id',
+        password: 'admin123',
+        role: 'ADMIN',
+        nomor_induk: ADMIN_NIP_DEFAULT,
+        nama_lengkap: 'Staf Tata Usaha IBD', // huruf & spasi tunggal saja
+        kelas: null,
+      },
+      {
+        email: 'dosen@questify.ac.id',
+        password: 'dosen123',
+        role: 'DOSEN',
+        nomor_induk: '0512088901',
+        nama_lengkap: 'Dosen Pengampu IBD', // tanpa gelar/tanda baca sesuai CHECK
+        kelas: null,
+      },
+      {
+        email: 'mahasiswa@questify.ac.id',
+        password: 'mhs123',
+        role: 'MAHASISWA',
+        nomor_induk: '20240140001',
+        nama_lengkap: 'Bagas Satya Widhi',
+        kelas: 'A', // tepat 1 huruf kapital sesuai CHECK & CHAR(1)
+      },
+    ];
 
-    // 2. Seed Dosen Utama (id_dosen = 1 untuk acuan DEFAULT 1 pada tabel mahasiswa)
-    await client.query(
-      `INSERT INTO akun (id_akun, id_tu, email, password, role)
-       VALUES (2, 1, 'dosen@questify.ac.id', $1, 'DOSEN')
-       ON CONFLICT (id_akun) DO NOTHING`,
-      [hashedDosenPass]
-    );
-    await client.query(
-      `INSERT INTO dosen (id_dosen, id_akun, nidn, nama_dosen)
-       VALUES (1, 2, '0512088901', 'Dosen Pengampu IBD, S.Kom., M.Kom.')
-       ON CONFLICT (id_dosen) DO NOTHING`
-    );
+    for (const user of daftarSeed) {
+      const existing = await client.query(
+        'SELECT id_akun, nomor_induk FROM v_profil_pengguna WHERE LOWER(email) = LOWER($1)',
+        [user.email]
+      );
 
-    // 3. Seed Contoh Mahasiswa (otomatis terhubung ke id_dosen = 1)
-    await client.query(
-      `INSERT INTO akun (id_akun, id_tu, email, password, role)
-       VALUES (3, 1, 'mahasiswa@questify.ac.id', $1, 'MAHASISWA')
-       ON CONFLICT (id_akun) DO NOTHING`,
-      [hashedMhsPass]
-    );
-    await client.query(
-      `INSERT INTO mahasiswa (id_mhs, id_akun, nim, nama_mhs, kelas)
-       VALUES (1, 3, '20240140001', 'Bagas Satya Widhi', 'IBD-A')
-       ON CONFLICT (id_mhs) DO NOTHING`
-    );
+      if (existing.rows.length > 0) {
+        if (user.role === 'ADMIN') {
+          adminNip = existing.rows[0].nomor_induk;
+        }
+        console.log(`Lewati ${user.email} (sudah terdaftar).`);
+        continue;
+      }
 
-    // Sinkronisasi ulang sequence SERIAL agar INSERT berikutnya tidak bentrok ID
-    await client.query(`SELECT setval('akun_id_akun_seq', (SELECT MAX(id_akun) FROM akun))`);
-    await client.query(`SELECT setval('tu_id_tu_seq', (SELECT MAX(id_tu) FROM tu))`);
-    await client.query(`SELECT setval('dosen_id_dosen_seq', (SELECT MAX(id_dosen) FROM dosen))`);
-    await client.query(`SELECT setval('mahasiswa_id_mhs_seq', (SELECT MAX(id_mhs) FROM mahasiswa))`);
+      const hashedPassword = await bcrypt.hash(user.password, 10);
+      await client.query(
+        'CALL sp_tambah_pengguna($1, $2, $3, $4, $5, $6, $7, NULL)',
+        [
+          adminNip,
+          user.email,
+          hashedPassword,
+          user.role,
+          user.nomor_induk,
+          user.nama_lengkap,
+          user.kelas,
+        ]
+      );
+
+      if (user.role === 'ADMIN') {
+        adminNip = user.nomor_induk;
+      }
+      console.log(`Berhasil seed ${user.role}: ${user.email}`);
+    }
 
     await client.query('COMMIT');
-    console.log('Seeding awal berhasil (Admin, Dosen Utama, dan Mahasiswa contoh siap digunakan).');
+    console.log('Seeding awal selesai.');
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Gagal melakukan seeding:', err);
   } finally {
     client.release();
-    pool.end();
+    await pool.end();
   }
 }
 
