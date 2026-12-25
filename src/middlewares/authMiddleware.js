@@ -15,7 +15,7 @@ const verifyToken = (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
-    req.user = decoded; // Berisi { id_akun, email, role, profile_id }
+    req.user = decoded; // Berisi { id_akun, email, role, nomor_induk }
     next();
   } catch (err) {
     return res.status(401).json({

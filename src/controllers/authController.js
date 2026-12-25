@@ -1,31 +1,30 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
+const { hashRefreshToken } = require('../utils/tokenHelper');
+const { mapPgError } = require('../utils/pgErrorHelper');
 
-// Menyimpan refresh token yang telah di-logout selama runtime server
-const revokedRefreshTokens = new Set();
-
-const fetchProfileByRole = async (id_akun, role) => {
-  if (role === 'ADMIN') {
-    const res = await pool.query(
-      'SELECT id_tu, nip, nama_tu FROM tu WHERE id_akun = $1',
-      [id_akun]
-    );
-    return res.rows[0] || null;
+const mapProfileFromView = (row) => {
+  if (!row) return null;
+  if (row.role === 'ADMIN') {
+    return {
+      nip: row.nomor_induk,
+      nama_tu: row.nama_lengkap,
+    };
   }
-  if (role === 'DOSEN') {
-    const res = await pool.query(
-      'SELECT id_dosen, nidn, nama_dosen FROM dosen WHERE id_akun = $1',
-      [id_akun]
-    );
-    return res.rows[0] || null;
+  if (row.role === 'DOSEN') {
+    return {
+      nidn: row.nomor_induk,
+      nama_dosen: row.nama_lengkap,
+    };
   }
-  if (role === 'MAHASISWA') {
-    const res = await pool.query(
-      'SELECT id_mhs, id_dosen, nim, nama_mhs, kelas FROM mahasiswa WHERE id_akun = $1',
-      [id_akun]
-    );
-    return res.rows[0] || null;
+  if (row.role === 'MAHASISWA') {
+    return {
+      nim: row.nomor_induk,
+      nama_mhs: row.nama_lengkap,
+      kelas: row.kelas,
+    };
   }
   return null;
 };
@@ -34,16 +33,25 @@ const generateTokens = (payload) => {
   const accessToken = jwt.sign(payload, process.env.JWT_ACCESS_SECRET, {
     expiresIn: process.env.JWT_ACCESS_EXPIRES || '15m',
   });
-  const refreshToken = jwt.sign(payload, process.env.JWT_REFRESH_SECRET, {
-    expiresIn: process.env.JWT_REFRESH_EXPIRES || '7d',
-  });
+  // jti menjamin hash SHA-256 refresh token selalu unik walau dibuat di detik yang sama
+  const refreshToken = jwt.sign(
+    { ...payload, jti: crypto.randomUUID() },
+    process.env.JWT_REFRESH_SECRET,
+    { expiresIn: process.env.JWT_REFRESH_EXPIRES || '7d' }
+  );
   return { accessToken, refreshToken };
+};
+
+const getTokenTtlSeconds = (token) => {
+  const decoded = jwt.decode(token);
+  if (!decoded || !decoded.exp) return 60;
+  return Math.max(1, decoded.exp - Math.floor(Date.now() / 1000));
 };
 
 // POST /api/auth/login
 const login = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
     if (!email || !password) {
       return res.status(400).json({
@@ -53,8 +61,10 @@ const login = async (req, res) => {
     }
 
     const akunResult = await pool.query(
-      'SELECT id_akun, id_tu, email, password, role FROM akun WHERE email = $1',
-      [email.trim()]
+      `SELECT id_akun, email, password_hash, role, nama_lengkap, nomor_induk, kelas
+       FROM v_auth_login
+       WHERE LOWER(email) = LOWER($1)`,
+      [String(email).trim()]
     );
 
     if (akunResult.rows.length === 0) {
@@ -65,7 +75,7 @@ const login = async (req, res) => {
     }
 
     const akun = akunResult.rows[0];
-    const isPasswordValid = await bcrypt.compare(password, akun.password);
+    const isPasswordValid = await bcrypt.compare(String(password), akun.password_hash);
 
     if (!isPasswordValid) {
       return res.status(401).json({
@@ -74,22 +84,26 @@ const login = async (req, res) => {
       });
     }
 
-    const profile = await fetchProfileByRole(akun.id_akun, akun.role);
-    const profile_id =
-      akun.role === 'ADMIN'
-        ? profile?.id_tu
-        : akun.role === 'DOSEN'
-        ? profile?.id_dosen
-        : profile?.id_mhs;
-
     const tokenPayload = {
       id_akun: akun.id_akun,
       email: akun.email,
       role: akun.role,
-      profile_id,
+      nomor_induk: akun.nomor_induk,
     };
 
     const { accessToken, refreshToken } = generateTokens(tokenPayload);
+    const refreshTokenHash = hashRefreshToken(refreshToken);
+    const refreshTtlSeconds = getTokenTtlSeconds(refreshToken);
+
+    await pool.query(
+      `CALL sp_simpan_refresh_token(
+         $1,
+         $2,
+         (CURRENT_TIMESTAMP + make_interval(secs => $3))::timestamp,
+         NULL
+       )`,
+      [akun.id_akun, refreshTokenHash, refreshTtlSeconds]
+    );
 
     return res.status(200).json({
       status: 'success',
@@ -101,95 +115,179 @@ const login = async (req, res) => {
           id_akun: akun.id_akun,
           email: akun.email,
           role: akun.role,
-          profile,
+          profile: mapProfileFromView(akun),
         },
       },
     });
   } catch (err) {
     console.error('Login error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Terjadi kesalahan pada server saat proses login.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Terjadi kesalahan pada server saat proses login.',
+      message: mapped.message,
     });
   }
 };
 
 // POST /api/auth/refresh
 const refresh = async (req, res) => {
+  const { refreshToken } = req.body || {};
+
+  if (!refreshToken || typeof refreshToken !== 'string') {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Refresh Token wajib disertakan.',
+    });
+  }
+
+  let decoded;
   try {
-    const { refreshToken } = req.body;
-
-    if (!refreshToken) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Refresh Token wajib disertakan.',
-      });
-    }
-
-    if (revokedRefreshTokens.has(refreshToken)) {
-      return res.status(401).json({
-        status: 'error',
-        message: 'Refresh Token sudah tidak berlaku. Silakan login kembali.',
-      });
-    }
-
-    const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
-    const newPayload = {
-      id_akun: decoded.id_akun,
-      email: decoded.email,
-      role: decoded.role,
-      profile_id: decoded.profile_id,
-    };
-
-    const newAccessToken = jwt.sign(newPayload, process.env.JWT_ACCESS_SECRET, {
-      expiresIn: process.env.JWT_ACCESS_EXPIRES || '15m',
-    });
-
-    return res.status(200).json({
-      status: 'success',
-      message: 'Access Token berhasil diperbarui.',
-      data: {
-        accessToken: newAccessToken,
-      },
-    });
+    decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
   } catch (err) {
     return res.status(401).json({
       status: 'error',
       message: 'Refresh Token kedaluwarsa atau tidak valid. Silakan login kembali.',
     });
   }
+
+  try {
+    const oldTokenHash = hashRefreshToken(refreshToken);
+
+    const activeTokenRes = await pool.query(
+      `SELECT id_akun
+       FROM v_refresh_token_aktif
+       WHERE token_hash = $1`,
+      [oldTokenHash]
+    );
+
+    if (
+      activeTokenRes.rows.length === 0 ||
+      activeTokenRes.rows[0].id_akun !== decoded.id_akun
+    ) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Refresh Token sudah tidak berlaku. Silakan login kembali.',
+      });
+    }
+
+    // Ambil ulang profil terbaru agar perubahan email/role/nomor_induk langsung terbawa
+    const profilRes = await pool.query(
+      `SELECT id_akun, email, role, nama_lengkap, nomor_induk, kelas
+       FROM v_profil_pengguna
+       WHERE id_akun = $1`,
+      [decoded.id_akun]
+    );
+
+    if (profilRes.rows.length === 0) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Akun pengguna tidak ditemukan. Silakan login kembali.',
+      });
+    }
+
+    const akun = profilRes.rows[0];
+    const newPayload = {
+      id_akun: akun.id_akun,
+      email: akun.email,
+      role: akun.role,
+      nomor_induk: akun.nomor_induk,
+    };
+
+    const { accessToken, refreshToken: newRefreshToken } = generateTokens(newPayload);
+    const newTokenHash = hashRefreshToken(newRefreshToken);
+    const refreshTtlSeconds = getTokenTtlSeconds(newRefreshToken);
+
+    await pool.query(
+      `CALL sp_rotasi_refresh_token(
+         $1,
+         $2,
+         (CURRENT_TIMESTAMP + make_interval(secs => $3))::timestamp,
+         NULL,
+         NULL
+       )`,
+      [oldTokenHash, newTokenHash, refreshTtlSeconds]
+    );
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Access Token berhasil diperbarui.',
+      data: {
+        accessToken,
+        refreshToken: newRefreshToken,
+      },
+    });
+  } catch (err) {
+    if (err.code === 'P0001') {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Refresh Token sudah tidak berlaku atau dicabut. Silakan login kembali.',
+      });
+    }
+    console.error('Refresh error:', err);
+    const mapped = mapPgError(err, 'Gagal memperbarui Access Token.');
+    return res.status(mapped.status).json({
+      status: 'error',
+      message: mapped.message,
+    });
+  }
 };
 
 // POST /api/auth/logout
 const logout = async (req, res) => {
-  const { refreshToken } = req.body || {};
-  if (refreshToken) {
-    revokedRefreshTokens.add(refreshToken);
+  try {
+    const { refreshToken } = req.body || {};
+    if (refreshToken && typeof refreshToken === 'string') {
+      const tokenHash = hashRefreshToken(refreshToken);
+      await pool.query('CALL sp_cabut_refresh_token($1, NULL)', [tokenHash]);
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Berhasil Logout.',
+    });
+  } catch (err) {
+    console.error('Logout error:', err);
+    const mapped = mapPgError(err, 'Gagal memproses logout.');
+    return res.status(mapped.status).json({
+      status: 'error',
+      message: mapped.message,
+    });
   }
-  return res.status(200).json({
-    status: 'success',
-    message: 'Berhasil Logout.',
-  });
 };
 
 // GET /api/auth/me
 const getMe = async (req, res) => {
   try {
-    const profile = await fetchProfileByRole(req.user.id_akun, req.user.role);
+    const profilRes = await pool.query(
+      `SELECT id_akun, email, role, nama_lengkap, nomor_induk, kelas
+       FROM v_profil_pengguna
+       WHERE id_akun = $1`,
+      [req.user.id_akun]
+    );
+
+    if (profilRes.rows.length === 0) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Pengguna tidak ditemukan.',
+      });
+    }
+
+    const akun = profilRes.rows[0];
     return res.status(200).json({
       status: 'success',
       data: {
-        id_akun: req.user.id_akun,
-        email: req.user.email,
-        role: req.user.role,
-        profile,
+        id_akun: akun.id_akun,
+        email: akun.email,
+        role: akun.role,
+        profile: mapProfileFromView(akun),
       },
     });
   } catch (err) {
     console.error('GetMe error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal mengambil profil pengguna.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil profil pengguna.',
+      message: mapped.message,
     });
   }
 };
