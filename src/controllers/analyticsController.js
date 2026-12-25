@@ -1,180 +1,312 @@
 const pool = require('../config/db');
+const { mapPgError } = require('../utils/pgErrorHelper');
 
-// GET /api/analytics/progress?id_mhs=...&id_modul=... (REQ-29 s.d. REQ-33 Khusus Dosen)
+const PG_INT_MAX = 2147483647;
+const VALID_PREDIKAT = ['A', 'AB', 'B', 'BC', 'C', 'D', 'E'];
+const KELAS_REGEX = /^[A-Z]$/;
+
+const LABEL_PREDIKAT = {
+  A: 'Excellent',
+  AB: 'Very good',
+  B: 'Good',
+  BC: 'Fair',
+  C: 'Satisfactory',
+  D: 'Passing',
+  E: 'Poor',
+};
+
+const parsePositiveInt = (raw) => {
+  const num = Number(raw);
+  return Number.isInteger(num) && num > 0 && num <= PG_INT_MAX ? num : null;
+};
+
+const getUserNomorInduk = async (idAkun, expectedRole) => {
+  const res = await pool.query(
+    `SELECT nomor_induk
+     FROM v_profil_pengguna
+     WHERE id_akun = $1 AND role = $2`,
+    [idAkun, expectedRole]
+  );
+  return res.rows[0]?.nomor_induk || null;
+};
+
+const buildDistribusiPredikat = (rows) => {
+  const distribusi = { A: 0, AB: 0, B: 0, BC: 0, C: 0, D: 0, E: 0 };
+  for (const row of rows) {
+    if (distribusi[row.predikat] !== undefined) {
+      distribusi[row.predikat] += 1;
+    }
+  }
+  return distribusi;
+};
+
+const formatProgresRow = (row) => ({
+  id_hasil: row.id_hasil,
+  id_challenge: row.id_challenge,
+  judul_challenge: row.judul_challenge,
+  id_modul: row.id_modul,
+  judul_modul: row.judul_modul,
+  nidn: row.nidn,
+  nama_dosen: row.nama_dosen,
+  nim: row.nim,
+  nama_mhs: row.nama_mhs,
+  kelas: row.kelas,
+  skor_mentah: Number(row.skor_mentah),
+  skor_akhir: Number(row.skor_akhir),
+  jumlah_percobaan: Number(row.jumlah_percobaan),
+  predikat: row.predikat,
+  label_predikat: LABEL_PREDIKAT[row.predikat] || null,
+  bobot_nilai: Number(row.bobot_nilai),
+  submitted_at: row.submitted_at,
+  updated_at: row.updated_at,
+});
+
+const formatRingkasanChallengeRow = (row) => ({
+  id_challenge: row.id_challenge,
+  judul_challenge: row.judul_challenge,
+  id_modul: row.id_modul,
+  judul_modul: row.judul_modul,
+  jumlah_peserta: Number(row.jumlah_peserta),
+  rata_rata_skor_akhir: Number(row.rata_rata_skor_akhir),
+  skor_tertinggi: Number(row.skor_tertinggi),
+  skor_terendah: Number(row.skor_terendah),
+  rata_rata_percobaan: Number(row.rata_rata_percobaan),
+});
+
+// GET /api/analytics/progress?id_challenge=...&id_modul=...&kelas=...&predikat=...&search=...
 const getClassProgressAnalytics = async (req, res) => {
   try {
-    const { id_mhs = '', id_modul = '' } = req.query;
-
-    const dosenRes = await pool.query('SELECT id_dosen FROM dosen WHERE id_akun = $1', [
-      req.user.id_akun,
-    ]);
-    const dosenId = dosenRes.rows[0]?.id_dosen;
-
-    if (!dosenId) {
+    const dosenNidn = await getUserNomorInduk(req.user.id_akun, 'DOSEN');
+    if (!dosenNidn) {
       return res.status(403).json({
         status: 'error',
-        message: 'Profil dosen tidak valid.',
+        message: 'Data dosen tidak ditemukan.',
       });
     }
 
-    const conditions = ['c.id_mhs IS NOT NULL', 'mhs.id_dosen = $1'];
-    const values = [dosenId];
+    const progresConditions = ['nidn = $1'];
+    const progresParams = [dosenNidn];
 
-    if (id_mhs && !Number.isNaN(Number(id_mhs))) {
-      values.push(Number(id_mhs));
-      conditions.push(`c.id_mhs = $${values.length}`);
+    const summaryConditions = ['c.nidn = $1'];
+    const summaryParams = [dosenNidn];
+
+    if (req.query.id_challenge !== undefined && String(req.query.id_challenge).trim() !== '') {
+      const idChallenge = parsePositiveInt(req.query.id_challenge);
+      if (!idChallenge) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter id_challenge tidak valid.',
+        });
+      }
+      progresParams.push(idChallenge);
+      progresConditions.push(`id_challenge = $${progresParams.length}`);
+
+      summaryParams.push(idChallenge);
+      summaryConditions.push(`r.id_challenge = $${summaryParams.length}`);
     }
 
-    if (id_modul && !Number.isNaN(Number(id_modul))) {
-      values.push(Number(id_modul));
-      conditions.push(`c.id_modul = $${values.length}`);
+    if (req.query.id_modul !== undefined && String(req.query.id_modul).trim() !== '') {
+      const idModul = parsePositiveInt(req.query.id_modul);
+      if (!idModul) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter id_modul tidak valid.',
+        });
+      }
+      progresParams.push(idModul);
+      progresConditions.push(`id_modul = $${progresParams.length}`);
+
+      summaryParams.push(idModul);
+      summaryConditions.push(`r.id_modul = $${summaryParams.length}`);
     }
 
-    const whereClause = `WHERE ${conditions.join(' AND ')}`;
+    if (req.query.kelas !== undefined && String(req.query.kelas).trim() !== '') {
+      const kelas = String(req.query.kelas).trim().toUpperCase();
+      if (!KELAS_REGEX.test(kelas)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter kelas harus berupa 1 huruf abjad (A-Z).',
+        });
+      }
+      progresParams.push(kelas);
+      progresConditions.push(`kelas = $${progresParams.length}`);
+    }
 
-    // 1. Rincian riwayat pengerjaan per mahasiswa & challenge (REQ-32)
-    const detailQuery = `
-      SELECT
-        c.id_challenge,
-        c.id_modul,
-        mod.judul_modul,
-        c.judul_challenge,
-        mhs.id_mhs,
-        mhs.nim,
-        mhs.nama_mhs,
-        mhs.kelas,
-        c.skor_mentah,
-        c.skor_akhir,
-        c.jumlah_percobaan,
-        c.predikat,
-        (c.predikat = 'A' AND c.jumlah_percobaan = 1) AS is_first_attempt_a,
-        c.submitted_at
-      FROM challenge c
-      JOIN mahasiswa mhs ON mhs.id_mhs = c.id_mhs
-      JOIN modul mod ON mod.id_modul = c.id_modul
-      ${whereClause}
-      ORDER BY c.submitted_at DESC NULLS LAST, mhs.nama_mhs ASC
-    `;
+    if (req.query.predikat !== undefined && String(req.query.predikat).trim() !== '') {
+      const predikat = String(req.query.predikat).trim().toUpperCase();
+      if (!VALID_PREDIKAT.includes(predikat)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter predikat tidak valid. Gunakan A, AB, B, BC, C, D, atau E.',
+        });
+      }
+      progresParams.push(predikat);
+      progresConditions.push(`predikat = $${progresParams.length}`);
+    }
 
-    // 2. Agregasi per Challenge untuk komponen Chart Jetpack Compose (REQ-30)
-    const chartQuery = `
-      SELECT
-        c.judul_challenge,
-        mod.judul_modul,
-        COUNT(c.id_mhs)::int AS total_peserta,
-        ROUND(AVG(c.skor_akhir), 2) AS rata_rata_skor,
-        ROUND(AVG(c.jumlah_percobaan), 2) AS rata_rata_percobaan,
-        COUNT(*) FILTER (WHERE c.predikat = 'A' AND c.jumlah_percobaan = 1)::int AS total_predikat_a_pertama
-      FROM challenge c
-      JOIN mahasiswa mhs ON mhs.id_mhs = c.id_mhs
-      JOIN modul mod ON mod.id_modul = c.id_modul
-      ${whereClause}
-      GROUP BY c.judul_challenge, mod.judul_modul
-      ORDER BY MIN(c.id_challenge) ASC
-    `;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    if (search) {
+      progresParams.push(`%${search}%`);
+      const idx = progresParams.length;
+      progresConditions.push(
+        `(nim ILIKE $${idx} OR nama_mhs ILIKE $${idx} OR judul_challenge ILIKE $${idx} OR judul_modul ILIKE $${idx})`
+      );
+    }
 
-    const [detailRes, chartRes] = await Promise.all([
-      pool.query(detailQuery, values),
-      pool.query(chartQuery, values),
+    const [progresRes, summaryRes] = await Promise.all([
+      pool.query(
+        `SELECT id_hasil, id_challenge, judul_challenge, id_modul, judul_modul,
+                nidn, nama_dosen, nim, nama_mhs, kelas,
+                skor_mentah, skor_akhir, jumlah_percobaan, predikat, bobot_nilai,
+                submitted_at, updated_at
+         FROM v_progres_challenge
+         WHERE ${progresConditions.join(' AND ')}
+         ORDER BY submitted_at DESC`,
+        progresParams
+      ),
+      pool.query(
+        `SELECT r.id_challenge, r.judul_challenge, r.id_modul, r.judul_modul,
+                r.jumlah_peserta, r.rata_rata_skor_akhir, r.skor_tertinggi,
+                r.skor_terendah, r.rata_rata_percobaan
+         FROM v_ringkasan_analitik_challenge r
+         INNER JOIN v_daftar_challenge c ON c.id_challenge = r.id_challenge
+         WHERE ${summaryConditions.join(' AND ')}
+         ORDER BY r.id_challenge DESC`,
+        summaryParams
+      ),
     ]);
 
-    const rows = detailRes.rows;
-    const totalRecords = rows.length;
-
-    const gradeDistribution = { A: 0, B: 0, C: 0, D: 0, E: 0 };
-    let sumScore = 0;
-    let sumAttempts = 0;
-
-    for (const r of rows) {
-      sumScore += Number(r.skor_akhir || 0);
-      sumAttempts += Number(r.jumlah_percobaan || 0);
-      if (r.predikat && Object.prototype.hasOwnProperty.call(gradeDistribution, r.predikat)) {
-        gradeDistribution[r.predikat] += 1;
-      }
-    }
+    const detailProgres = progresRes.rows.map(formatProgresRow);
+    const totalPengumpulan = detailProgres.length;
+    const totalMahasiswaUnik = new Set(detailProgres.map((r) => r.nim)).size;
+    const rataRataSkorAkhir = totalPengumpulan > 0
+      ? Number(
+          (detailProgres.reduce((acc, r) => acc + r.skor_akhir, 0) / totalPengumpulan).toFixed(2)
+        )
+      : 0;
+    const rataRataBobot = totalPengumpulan > 0
+      ? Number(
+          (detailProgres.reduce((acc, r) => acc + r.bobot_nilai, 0) / totalPengumpulan).toFixed(2)
+        )
+      : 0;
 
     return res.status(200).json({
       status: 'success',
       data: {
-        summary: {
-          total_pengerjaan: totalRecords,
-          rata_rata_skor_kelas: totalRecords > 0 ? Number((sumScore / totalRecords).toFixed(2)) : 0,
-          rata_rata_percobaan: totalRecords > 0 ? Number((sumAttempts / totalRecords).toFixed(2)) : 0,
-          distribusi_predikat: gradeDistribution,
+        ringkasan_keseluruhan: {
+          total_pengumpulan: totalPengumpulan,
+          total_mahasiswa_unik: totalMahasiswaUnik,
+          rata_rata_skor_akhir: rataRataSkorAkhir,
+          rata_rata_bobot: rataRataBobot,
+          distribusi_predikat: buildDistribusiPredikat(detailProgres),
         },
-        chart_series: chartRes.rows,
-        riwayat_detail: rows,
+        ringkasan_per_challenge: summaryRes.rows.map(formatRingkasanChallengeRow),
+        detail_progres: detailProgres,
       },
     });
   } catch (err) {
     console.error('getClassProgressAnalytics error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat analitik progres kelas.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal memuat data analitik perkembangan mahasiswa.',
+      message: mapped.message,
     });
   }
 };
 
-// GET /api/analytics/my-progress (Riwayat Nilai & Progress Pribadi Mahasiswa)
+// GET /api/analytics/my-progress?id_challenge=...&id_modul=...&search=...
 const getMyProgress = async (req, res) => {
   try {
-    const mhsRes = await pool.query('SELECT id_mhs, nim, nama_mhs, kelas FROM mahasiswa WHERE id_akun = $1', [
-      req.user.id_akun,
-    ]);
-    const mahasiswa = mhsRes.rows[0];
-
-    if (!mahasiswa) {
+    const mhsNim = await getUserNomorInduk(req.user.id_akun, 'MAHASISWA');
+    if (!mhsNim) {
       return res.status(403).json({
         status: 'error',
-        message: 'Profil mahasiswa tidak valid.',
+        message: 'Data mahasiswa tidak ditemukan.',
       });
     }
 
-    const historyRes = await pool.query(
-      `SELECT
-         c.id_challenge,
-         c.id_modul,
-         mod.judul_modul,
-         c.judul_challenge,
-         c.skor_mentah,
-         c.skor_akhir,
-         c.jumlah_percobaan,
-         c.predikat,
-         (c.predikat = 'A' AND c.jumlah_percobaan = 1) AS is_first_attempt_a,
-         c.submitted_at
-       FROM challenge c
-       JOIN modul mod ON mod.id_modul = c.id_modul
-       WHERE c.id_mhs = $1
-       ORDER BY c.submitted_at DESC NULLS LAST`,
-      [mahasiswa.id_mhs]
-    );
+    const conditions = ['nim = $1'];
+    const params = [mhsNim];
 
-    const items = historyRes.rows;
-    const totalCompleted = items.length;
-    const avgScore =
-      totalCompleted > 0
-        ? Number(
-            (items.reduce((acc, cur) => acc + Number(cur.skor_akhir || 0), 0) / totalCompleted).toFixed(2)
-          )
-        : 0;
+    if (req.query.id_challenge !== undefined && String(req.query.id_challenge).trim() !== '') {
+      const idChallenge = parsePositiveInt(req.query.id_challenge);
+      if (!idChallenge) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter id_challenge tidak valid.',
+        });
+      }
+      params.push(idChallenge);
+      conditions.push(`id_challenge = $${params.length}`);
+    }
+
+    if (req.query.id_modul !== undefined && String(req.query.id_modul).trim() !== '') {
+      const idModul = parsePositiveInt(req.query.id_modul);
+      if (!idModul) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter id_modul tidak valid.',
+        });
+      }
+      params.push(idModul);
+      conditions.push(`id_modul = $${params.length}`);
+    }
+
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(`(judul_challenge ILIKE $${idx} OR judul_modul ILIKE $${idx})`);
+    }
+
+    const [riwayatRes, totalChallengeRes] = await Promise.all([
+      pool.query(
+        `SELECT id_hasil, id_challenge, judul_challenge, id_modul, judul_modul,
+                nidn, nama_dosen, nim, nama_mhs, kelas,
+                skor_mentah, skor_akhir, jumlah_percobaan, predikat, bobot_nilai,
+                submitted_at, updated_at
+         FROM v_progres_challenge
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY submitted_at DESC`,
+        params
+      ),
+      pool.query(
+        'SELECT COUNT(*)::INTEGER AS total_challenge_tersedia FROM v_daftar_challenge'
+      ),
+    ]);
+
+    const riwayat = riwayatRes.rows.map(formatProgresRow);
+    const totalDikerjakan = riwayat.length;
+    const rataRataSkorAkhir = totalDikerjakan > 0
+      ? Number((riwayat.reduce((acc, r) => acc + r.skor_akhir, 0) / totalDikerjakan).toFixed(2))
+      : 0;
+    const rataRataBobot = totalDikerjakan > 0
+      ? Number((riwayat.reduce((acc, r) => acc + r.bobot_nilai, 0) / totalDikerjakan).toFixed(2))
+      : 0;
+    const skorTertinggi = totalDikerjakan > 0
+      ? Math.max(...riwayat.map((r) => r.skor_akhir))
+      : 0;
 
     return res.status(200).json({
       status: 'success',
       data: {
-        mahasiswa,
-        summary: {
-          total_challenge_selesai: totalCompleted,
-          rata_rata_skor: avgScore,
-          total_predikat_a_pertama: items.filter((i) => i.is_first_attempt_a).length,
+        ringkasan: {
+          total_challenge_tersedia: totalChallengeRes.rows[0]?.total_challenge_tersedia || 0,
+          total_challenge_dikerjakan: totalDikerjakan,
+          rata_rata_skor_akhir: rataRataSkorAkhir,
+          rata_rata_bobot: rataRataBobot,
+          skor_tertinggi: skorTertinggi,
+          distribusi_predikat: buildDistribusiPredikat(riwayat),
         },
-        riwayat: items,
+        riwayat,
       },
     });
   } catch (err) {
     console.error('getMyProgress error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat riwayat progres pribadi.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil riwayat nilai mahasiswa.',
+      message: mapped.message,
     });
   }
 };

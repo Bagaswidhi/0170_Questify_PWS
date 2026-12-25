@@ -1,661 +1,782 @@
 const pool = require('../config/db');
+const { mapPgError } = require('../utils/pgErrorHelper');
 
-// Helper: Ambil id_dosen dari id_akun JWT
-const getDosenIdByAkun = async (client, id_akun) => {
-  const res = await client.query('SELECT id_dosen FROM dosen WHERE id_akun = $1', [id_akun]);
-  return res.rows[0]?.id_dosen || null;
+const PG_INT_MAX = 2147483647;
+const PG_SMALLINT_MAX = 32767;
+const VALID_KUNCI = ['A', 'B', 'C', 'D'];
+const JUDUL_CHALLENGE_REGEX = /^[A-Za-z0-9]+( [A-Za-z0-9]+)*$/;
+
+const LABEL_PREDIKAT = {
+  A: 'Excellent',
+  AB: 'Very good',
+  B: 'Good',
+  BC: 'Fair',
+  C: 'Satisfactory',
+  D: 'Passing',
+  E: 'Poor',
 };
 
-// Helper: Ambil id_mhs dari id_akun JWT
-const getMahasiswaIdByAkun = async (client, id_akun) => {
-  const res = await client.query('SELECT id_mhs FROM mahasiswa WHERE id_akun = $1', [id_akun]);
-  return res.rows[0]?.id_mhs || null;
+const parsePositiveInt = (raw, max = PG_INT_MAX) => {
+  const num = Number(raw);
+  return Number.isInteger(num) && num > 0 && num <= max ? num : null;
 };
 
-// Helper: Mesin Kalkulasi Attempt-Based Range Grading (REQ-27)
-const calculateAttemptBasedGrade = ({ skorMentah, jumlahPercobaan }) => {
-  const raw = Number(skorMentah);
+const getUserNomorInduk = async (idAkun, expectedRole) => {
+  const res = await pool.query(
+    `SELECT nomor_induk
+     FROM v_profil_pengguna
+     WHERE id_akun = $1 AND role = $2`,
+    [idAkun, expectedRole]
+  );
+  return res.rows[0]?.nomor_induk || null;
+};
 
-  // Tentukan faktor pengali berdasarkan jumlah percobaan
-  let attemptMultiplier = 0.60; // Percobaan ke-5 dan seterusnya (maksimal C = 60.00)
-  if (jumlahPercobaan === 1) {
-    attemptMultiplier = 1.00; // Maksimal A (100.00)
-  } else if (jumlahPercobaan === 2) {
-    attemptMultiplier = 0.79; // Maksimal AB (79.00)
-  } else if (jumlahPercobaan === 3) {
-    attemptMultiplier = 0.74; // Maksimal B (74.00)
-  } else if (jumlahPercobaan === 4) {
-    attemptMultiplier = 0.65; // Maksimal BC (65.00)
-  }
-
-  const skorAkhir = Number((raw * attemptMultiplier).toFixed(2));
-
-  // Konversi skor_akhir ke Predikat & Weight berdasarkan tabel Score Convention
-  let predikat = 'E';
-  let bobot = 0;
-
-  if (skorAkhir >= 80) {
-    predikat = 'A';
-    bobot = 4;
-  } else if (skorAkhir >= 75) {
-    predikat = 'AB';
-    bobot = 3.5;
-  } else if (skorAkhir >= 66) {
-    predikat = 'B';
-    bobot = 3;
-  } else if (skorAkhir >= 61) {
-    predikat = 'BC';
-    bobot = 2.5;
-  } else if (skorAkhir >= 50) {
-    predikat = 'C';
-    bobot = 2;
-  } else if (skorAkhir >= 35) {
-    predikat = 'D';
-    bobot = 1;
-  } else {
-    predikat = 'E';
-    bobot = 0;
-  }
-
+const formatHasilRow = (row) => {
+  if (!row) return null;
   return {
-    skor_mentah: Number(raw.toFixed(2)),
-    skor_akhir: skorAkhir,
-    predikat,
-    bobot,
-    is_first_attempt_a: predikat === 'A' && jumlahPercobaan === 1,
+    id_hasil: row.id_hasil,
+    skor_mentah: Number(row.skor_mentah),
+    skor_akhir: Number(row.skor_akhir),
+    jumlah_percobaan: Number(row.jumlah_percobaan),
+    predikat: row.predikat,
+    label_predikat: LABEL_PREDIKAT[row.predikat] || null,
+    bobot_nilai: Number(row.bobot_nilai),
+    submitted_at: row.submitted_at,
+    updated_at: row.updated_at,
   };
 };
 
-// GET /api/challenges?id_modul=...&search=... (REQ-21 Read & REQ-22 Search)
+const validateJudulChallenge = (raw) => {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return { error: 'Judul challenge wajib diisi.' };
+  }
+  const clean = raw.trim();
+  if (clean.length > 100) {
+    return { error: 'Judul challenge maksimal 100 karakter.' };
+  }
+  if (!JUDUL_CHALLENGE_REGEX.test(clean)) {
+    return {
+      error: 'Judul challenge hanya boleh berisi huruf, angka, dan spasi tunggal (tanpa simbol).',
+    };
+  }
+  return { value: clean };
+};
+
+const validateSoalList = (rawSoal) => {
+  if (!Array.isArray(rawSoal) || rawSoal.length === 0) {
+    return { error: 'Daftar soal wajib berupa array dan minimal berisi 1 soal.' };
+  }
+
+  const usedNomor = new Set();
+  const cleanedList = [];
+
+  for (let i = 0; i < rawSoal.length; i++) {
+    const item = rawSoal[i];
+    const label = `Soal ke-${i + 1}`;
+
+    if (!item || typeof item !== 'object') {
+      return { error: `${label} tidak valid.` };
+    }
+
+    let nomorSoal = i + 1;
+    if (item.nomor_soal !== undefined && item.nomor_soal !== null && item.nomor_soal !== '') {
+      const parsedNomor = parsePositiveInt(item.nomor_soal, PG_SMALLINT_MAX);
+      if (!parsedNomor) {
+        return { error: `${label}: nomor_soal harus berupa angka bulat 1-${PG_SMALLINT_MAX}.` };
+      }
+      nomorSoal = parsedNomor;
+    }
+
+    if (usedNomor.has(nomorSoal)) {
+      return { error: `Nomor soal ${nomorSoal} terduplikasi di dalam daftar soal.` };
+    }
+    usedNomor.add(nomorSoal);
+
+    const pertanyaan = typeof item.pertanyaan === 'string' ? item.pertanyaan.trim() : '';
+    if (!pertanyaan) {
+      return { error: `${label}: pertanyaan wajib diisi.` };
+    }
+
+    const opsiKeys = ['opsi_a', 'opsi_b', 'opsi_c', 'opsi_d'];
+    const opsiClean = {};
+    const opsiLowerSet = new Set();
+
+    for (const key of opsiKeys) {
+      const val = typeof item[key] === 'string' ? item[key].trim() : '';
+      if (!val) {
+        return { error: `${label}: ${key} wajib diisi.` };
+      }
+      if (val.length > 255) {
+        return { error: `${label}: ${key} maksimal 255 karakter.` };
+      }
+      const lower = val.toLowerCase();
+      if (opsiLowerSet.has(lower)) {
+        return { error: `${label}: setiap pilihan jawaban (opsi A-D) harus berbeda.` };
+      }
+      opsiLowerSet.add(lower);
+      opsiClean[key] = val;
+    }
+
+    const kunci = typeof item.kunci_jawaban === 'string'
+      ? item.kunci_jawaban.trim().toUpperCase()
+      : '';
+    if (!VALID_KUNCI.includes(kunci)) {
+      return { error: `${label}: kunci_jawaban wajib salah satu dari A, B, C, atau D.` };
+    }
+
+    cleanedList.push({
+      nomor_soal: nomorSoal,
+      pertanyaan,
+      ...opsiClean,
+      kunci_jawaban: kunci,
+    });
+  }
+
+  return { value: cleanedList };
+};
+
+// GET /api/challenges?search=...&id_modul=...&nidn=...
 const getAllChallenges = async (req, res) => {
   try {
-    const { id_modul = '', search = '' } = req.query;
-    const isMahasiswa = req.user.role === 'MAHASISWA';
-    const mhsId = isMahasiswa ? await getMahasiswaIdByAkun(pool, req.user.id_akun) : null;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const nidn = typeof req.query.nidn === 'string' ? req.query.nidn.trim() : '';
+    const rawIdModul = req.query.id_modul;
 
-    const conditions = ['c.id_mhs IS NULL']; // Hanya ambil master challenge
-    const values = [];
+    const conditions = [];
+    const params = [];
 
-    if (id_modul && !Number.isNaN(Number(id_modul))) {
-      values.push(Number(id_modul));
-      conditions.push(`c.id_modul = $${values.length}`);
+    if (rawIdModul !== undefined && String(rawIdModul).trim() !== '') {
+      const idModul = parsePositiveInt(rawIdModul);
+      if (!idModul) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter id_modul tidak valid.',
+        });
+      }
+      params.push(idModul);
+      conditions.push(`id_modul = $${params.length}`);
     }
 
-    if (search.trim() !== '') {
-      values.push(`%${search.trim()}%`);
-      conditions.push(`c.judul_challenge ILIKE $${values.length}`);
+    if (nidn) {
+      params.push(nidn);
+      conditions.push(`nidn = $${params.length}`);
     }
 
-    let mhsJoin = '';
-    let mhsSelect = '';
-    if (isMahasiswa && mhsId) {
-      values.push(mhsId);
-      const mhsIdx = values.length;
-      mhsJoin = `
-        LEFT JOIN challenge attempt
-          ON attempt.id_modul = c.id_modul
-          AND attempt.id_dosen = c.id_dosen
-          AND attempt.judul_challenge = c.judul_challenge
-          AND attempt.id_mhs = $${mhsIdx}
-      `;
-      mhsSelect = `,
-        COALESCE(attempt.skor_mentah, 0.00) AS skor_mentah_mhs,
-        COALESCE(attempt.skor_akhir, 0.00) AS skor_akhir_mhs,
-        COALESCE(attempt.jumlah_percobaan, 0) AS jumlah_percobaan_mhs,
-        attempt.predikat AS predikat_mhs,
-        attempt.submitted_at AS submitted_at_mhs
-      `;
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(judul_challenge ILIKE $${idx} OR judul_modul ILIKE $${idx} OR nama_dosen ILIKE $${idx})`
+      );
     }
 
-    const query = `
-      SELECT
-        c.id_challenge,
-        c.id_modul,
-        m.judul_modul,
-        c.id_dosen,
-        d.nama_dosen,
-        c.judul_challenge,
-        c.daftar_soal,
-        ${isMahasiswa ? '' : 'c.kunci_jawaban,'}
-        c.batas_skor_a,
-        c.batas_skor_b,
-        c.batas_skor_c,
-        c.created_at,
-        c.updated_at
-        ${mhsSelect}
-      FROM challenge c
-      JOIN modul m ON m.id_modul = c.id_modul
-      JOIN dosen d ON d.id_dosen = c.id_dosen
-      ${mhsJoin}
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY c.id_challenge ASC
-    `;
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const result = await pool.query(
+      `SELECT id_challenge, id_modul, judul_modul, nidn, nama_dosen, judul_challenge,
+              jumlah_soal, created_at, updated_at
+       FROM v_daftar_challenge
+       ${whereClause}
+       ORDER BY id_challenge DESC`,
+      params
+    );
 
-    const result = await pool.query(query, values);
+    let data = result.rows;
+
+    // Untuk mahasiswa, sisipkan status & hasil pengerjaan pribadinya jika sudah pernah submit
+    if (req.user.role === 'MAHASISWA' && data.length > 0) {
+      const mhsNim = await getUserNomorInduk(req.user.id_akun, 'MAHASISWA');
+      if (mhsNim) {
+        const hasilRes = await pool.query(
+          `SELECT id_hasil, id_challenge, skor_mentah, skor_akhir, jumlah_percobaan,
+                  predikat, bobot_nilai, submitted_at, updated_at
+           FROM v_progres_challenge
+           WHERE nim = $1`,
+          [mhsNim]
+        );
+        const hasilMap = new Map(hasilRes.rows.map((r) => [r.id_challenge, formatHasilRow(r)]));
+        data = data.map((item) => ({
+          ...item,
+          hasil_saya: hasilMap.get(item.id_challenge) || null,
+        }));
+      }
+    }
 
     return res.status(200).json({
       status: 'success',
-      total: result.rows.length,
-      data: result.rows,
+      data,
     });
   } catch (err) {
     console.error('getAllChallenges error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat daftar challenge.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil daftar challenge.',
+      message: mapped.message,
     });
   }
 };
 
 // GET /api/challenges/:id
 const getChallengeById = async (req, res) => {
+  const challengeId = parsePositiveInt(req.params.id);
+  if (!challengeId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID challenge tidak valid.',
+    });
+  }
+
   try {
-    const { id } = req.params;
-    const isMahasiswa = req.user.role === 'MAHASISWA';
-    const mhsId = isMahasiswa ? await getMahasiswaIdByAkun(pool, req.user.id_akun) : null;
+    const metaRes = await pool.query(
+      `SELECT id_challenge, id_modul, judul_modul, nidn, nama_dosen, judul_challenge,
+              jumlah_soal, created_at, updated_at
+       FROM v_daftar_challenge
+       WHERE id_challenge = $1`,
+      [challengeId]
+    );
 
-    const query = `
-      SELECT
-        c.id_challenge,
-        c.id_modul,
-        m.judul_modul,
-        c.id_dosen,
-        d.nama_dosen,
-        c.judul_challenge,
-        c.daftar_soal,
-        ${isMahasiswa ? '' : 'c.kunci_jawaban,'}
-        c.batas_skor_a,
-        c.batas_skor_b,
-        c.batas_skor_c,
-        c.created_at,
-        c.updated_at
-      FROM challenge c
-      JOIN modul m ON m.id_modul = c.id_modul
-      JOIN dosen d ON d.id_dosen = c.id_dosen
-      WHERE c.id_challenge = $1 AND c.id_mhs IS NULL
-    `;
-
-    const result = await pool.query(query, [id]);
-    if (result.rows.length === 0) {
+    if (metaRes.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
         message: 'Challenge tidak ditemukan.',
       });
     }
 
-    const challengeData = result.rows[0];
+    const challenge = metaRes.rows[0];
+    let soalRows;
+    let hasilSaya = null;
 
-    // Sertakan progres terakhir mahasiswa jika role adalah MAHASISWA
-    if (isMahasiswa && mhsId) {
-      const attemptRes = await pool.query(
-        `SELECT skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at
-         FROM challenge
-         WHERE id_modul = $1 AND id_dosen = $2 AND judul_challenge = $3 AND id_mhs = $4`,
-        [challengeData.id_modul, challengeData.id_dosen, challengeData.judul_challenge, mhsId]
+    if (req.user.role === 'DOSEN') {
+      const soalRes = await pool.query(
+        `SELECT id_soal, id_challenge, nomor_soal, pertanyaan,
+                opsi_a, opsi_b, opsi_c, opsi_d, kunci_jawaban, created_at, updated_at
+         FROM v_soal_challenge_dosen
+         WHERE id_challenge = $1
+         ORDER BY nomor_soal ASC`,
+        [challengeId]
       );
-      challengeData.riwayat_mahasiswa = attemptRes.rows[0] || {
-        skor_mentah: 0,
-        skor_akhir: 0,
-        jumlah_percobaan: 0,
-        predikat: null,
-        submitted_at: null,
-      };
+      soalRows = soalRes.rows;
+    } else {
+      const soalRes = await pool.query(
+        `SELECT id_soal, id_challenge, nomor_soal, pertanyaan,
+                opsi_a, opsi_b, opsi_c, opsi_d
+         FROM v_soal_challenge_mahasiswa
+         WHERE id_challenge = $1
+         ORDER BY nomor_soal ASC`,
+        [challengeId]
+      );
+      soalRows = soalRes.rows;
+
+      const mhsNim = await getUserNomorInduk(req.user.id_akun, 'MAHASISWA');
+      if (mhsNim) {
+        const hasilRes = await pool.query(
+          `SELECT id_hasil, skor_mentah, skor_akhir, jumlah_percobaan,
+                  predikat, bobot_nilai, submitted_at, updated_at
+           FROM v_progres_challenge
+           WHERE id_challenge = $1 AND nim = $2`,
+          [challengeId, mhsNim]
+        );
+        hasilSaya = formatHasilRow(hasilRes.rows[0] || null);
+      }
     }
 
     return res.status(200).json({
       status: 'success',
-      data: challengeData,
+      data: {
+        ...challenge,
+        ...(req.user.role === 'MAHASISWA' ? { hasil_saya: hasilSaya } : {}),
+        soal: soalRows,
+      },
     });
   } catch (err) {
     console.error('getChallengeById error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat detail challenge.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil detail challenge.',
+      message: mapped.message,
     });
   }
 };
 
-// POST /api/challenges (REQ-23 Create Challenge oleh Dosen)
+// POST /api/challenges
 const createChallenge = async (req, res) => {
+  const body = req.body || {};
+  const idModul = parsePositiveInt(body.id_modul);
+  if (!idModul) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'id_modul wajib diisi dengan angka bulat positif yang valid.',
+    });
+  }
+
+  const judulRes = validateJudulChallenge(body.judul_challenge);
+  if (judulRes.error) {
+    return res.status(400).json({ status: 'error', message: judulRes.error });
+  }
+
+  const soalRes = validateSoalList(body.soal);
+  if (soalRes.error) {
+    return res.status(400).json({ status: 'error', message: soalRes.error });
+  }
+
+  let client;
   try {
-    const {
-      id_modul,
-      judul_challenge,
-      daftar_soal,
-      kunci_jawaban,
-      batas_skor_a = 85.0,
-      batas_skor_b = 70.0,
-      batas_skor_c = 55.0,
-    } = req.body;
-
-    if (!id_modul || !judul_challenge || judul_challenge.trim().length < 5) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'ID modul dan judul challenge (minimal 5 karakter) wajib diisi.',
-      });
-    }
-
-    if (!Array.isArray(daftar_soal) || daftar_soal.length === 0) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'daftar_soal harus berupa array soal yang tidak kosong.',
-      });
-    }
-
-    if (!Array.isArray(kunci_jawaban) || kunci_jawaban.length !== daftar_soal.length) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'kunci_jawaban harus berupa array dengan jumlah item yang sama dengan daftar_soal.',
-      });
-    }
-
-    const a = Number(batas_skor_a);
-    const b = Number(batas_skor_b);
-    const c = Number(batas_skor_c);
-
-    if (!(a <= 100 && a > b && b > c && c > 0)) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Ambang batas skor harus memenuhi aturan: 100 >= batas_skor_a > batas_skor_b > batas_skor_c > 0.',
-      });
-    }
-
-    const dosenId = await getDosenIdByAkun(pool, req.user.id_akun);
-    if (!dosenId) {
-      return res.status(403).json({
-        status: 'error',
-        message: 'Profil dosen pembuat challenge tidak valid.',
-      });
-    }
-
-    // Pastikan modul ada di database
-    const modulCheck = await pool.query('SELECT id_modul FROM modul WHERE id_modul = $1', [id_modul]);
+    const modulCheck = await pool.query(
+      'SELECT id_modul FROM v_daftar_modul WHERE id_modul = $1',
+      [idModul]
+    );
     if (modulCheck.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
-        message: 'Modul IBD yang dipilih tidak ditemukan.',
+        message: 'Modul yang dipilih tidak ditemukan.',
       });
     }
 
-    const insertQuery = `
-      INSERT INTO challenge (
-        id_modul, id_dosen, id_mhs, judul_challenge,
-        daftar_soal, kunci_jawaban, batas_skor_a, batas_skor_b, batas_skor_c
-      )
-      VALUES ($1, $2, NULL, $3, $4::jsonb, $5::jsonb, $6, $7, $8)
-      RETURNING *
-    `;
+    const dosenNidn = await getUserNomorInduk(req.user.id_akun, 'DOSEN');
+    if (!dosenNidn) {
+      return res.status(403).json({
+        status: 'error',
+        message: 'Data dosen pembuat challenge tidak ditemukan.',
+      });
+    }
 
-    const result = await pool.query(insertQuery, [
-      id_modul,
-      dosenId,
-      judul_challenge.trim(),
-      JSON.stringify(daftar_soal),
-      JSON.stringify(kunci_jawaban),
-      a,
-      b,
-      c,
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const spChallengeRes = await client.query(
+      'CALL sp_tambah_challenge($1::int, $2::varchar, $3::varchar, NULL)',
+      [idModul, dosenNidn, judulRes.value]
+    );
+    const newChallengeId = spChallengeRes.rows[0]?.p_id_challenge;
+
+    for (const s of soalRes.value) {
+      await client.query(
+        `CALL sp_tambah_soal(
+           $1::int, $2::smallint, $3::text,
+           $4::varchar, $5::varchar, $6::varchar, $7::varchar,
+           $8::char(1), NULL
+         )`,
+        [
+          newChallengeId,
+          s.nomor_soal,
+          s.pertanyaan,
+          s.opsi_a,
+          s.opsi_b,
+          s.opsi_c,
+          s.opsi_d,
+          s.kunci_jawaban,
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+
+    const [createdMeta, createdSoal] = await Promise.all([
+      pool.query(
+        `SELECT id_challenge, id_modul, judul_modul, nidn, nama_dosen, judul_challenge,
+                jumlah_soal, created_at, updated_at
+         FROM v_daftar_challenge
+         WHERE id_challenge = $1`,
+        [newChallengeId]
+      ),
+      pool.query(
+        `SELECT id_soal, id_challenge, nomor_soal, pertanyaan,
+                opsi_a, opsi_b, opsi_c, opsi_d, kunci_jawaban, created_at, updated_at
+         FROM v_soal_challenge_dosen
+         WHERE id_challenge = $1
+         ORDER BY nomor_soal ASC`,
+        [newChallengeId]
+      ),
     ]);
 
     return res.status(201).json({
       status: 'success',
-      message: 'Challenge berhasil ditambahkan.',
-      data: result.rows[0],
+      message: 'Challenge beserta daftar soal berhasil dibuat.',
+      data: {
+        ...createdMeta.rows[0],
+        soal: createdSoal.rows,
+      },
     });
   } catch (err) {
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackErr) {
+        console.error('Rollback createChallenge error:', rollbackErr.message);
+      }
+    }
     console.error('createChallenge error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal menambahkan challenge.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal membuat challenge.',
+      message: mapped.message,
     });
+  } finally {
+    if (client) client.release();
   }
 };
 
-// PUT /api/challenges/:id (REQ-24 Update Challenge oleh Dosen Pemilik)
+// PUT /api/challenges/:id
 const updateChallenge = async (req, res) => {
-  const client = await pool.connect();
+  const challengeId = parsePositiveInt(req.params.id);
+  if (!challengeId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID challenge tidak valid.',
+    });
+  }
+
+  const body = req.body || {};
+  const hasIdModul = body.id_modul !== undefined && body.id_modul !== null;
+  const hasJudul = body.judul_challenge !== undefined && body.judul_challenge !== null;
+  const hasSoal = body.soal !== undefined;
+
+  if (!hasIdModul && !hasJudul && !hasSoal) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Minimal satu field (id_modul, judul_challenge, atau soal) harus dikirim.',
+    });
+  }
+
+  let idModulBaru = null;
+  if (hasIdModul) {
+    idModulBaru = parsePositiveInt(body.id_modul);
+    if (!idModulBaru) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'id_modul tidak valid.',
+      });
+    }
+  }
+
+  let judulBaru = null;
+  if (hasJudul) {
+    const judulRes = validateJudulChallenge(body.judul_challenge);
+    if (judulRes.error) {
+      return res.status(400).json({ status: 'error', message: judulRes.error });
+    }
+    judulBaru = judulRes.value;
+  }
+
+  let soalBaru = null;
+  if (hasSoal) {
+    const soalRes = validateSoalList(body.soal);
+    if (soalRes.error) {
+      return res.status(400).json({ status: 'error', message: soalRes.error });
+    }
+    soalBaru = soalRes.value;
+  }
+
+  let client;
   try {
-    const { id } = req.params;
-    const {
-      id_modul,
-      judul_challenge,
-      daftar_soal,
-      kunci_jawaban,
-      batas_skor_a,
-      batas_skor_b,
-      batas_skor_c,
-    } = req.body;
-
-    await client.query('BEGIN');
-
-    const existingRes = await client.query(
-      'SELECT * FROM challenge WHERE id_challenge = $1 AND id_mhs IS NULL',
-      [id]
+    const existingRes = await pool.query(
+      'SELECT id_challenge, nidn FROM v_daftar_challenge WHERE id_challenge = $1',
+      [challengeId]
     );
     if (existingRes.rows.length === 0) {
-      await client.query('ROLLBACK');
       return res.status(404).json({
         status: 'error',
         message: 'Challenge tidak ditemukan.',
       });
     }
 
-    const oldData = existingRes.rows[0];
-    const dosenId = await getDosenIdByAkun(client, req.user.id_akun);
-
-    if (oldData.id_dosen !== dosenId) {
-      await client.query('ROLLBACK');
+    const dosenNidn = await getUserNomorInduk(req.user.id_akun, 'DOSEN');
+    if (!dosenNidn || dosenNidn !== existingRes.rows[0].nidn) {
       return res.status(403).json({
         status: 'error',
-        message: 'Anda hanya dapat mengubah challenge yang Anda buat sendiri.',
+        message: 'Anda hanya dapat mengubah challenge milik Anda sendiri.',
       });
     }
 
-    const nextModul = id_modul ?? oldData.id_modul;
-    const nextJudul = judul_challenge ? judul_challenge.trim() : oldData.judul_challenge;
-    const nextSoal = daftar_soal ?? oldData.daftar_soal;
-    const nextKunci = kunci_jawaban ?? oldData.kunci_jawaban;
-    const nextA = Number(batas_skor_a ?? oldData.batas_skor_a);
-    const nextB = Number(batas_skor_b ?? oldData.batas_skor_b);
-    const nextC = Number(batas_skor_c ?? oldData.batas_skor_c);
-
-    if (nextJudul.length < 5 || nextJudul.length > 150) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: 'Judul challenge harus terdiri atas 5 hingga 150 karakter.',
-      });
+    if (idModulBaru !== null) {
+      const modulCheck = await pool.query(
+        'SELECT id_modul FROM v_daftar_modul WHERE id_modul = $1',
+        [idModulBaru]
+      );
+      if (modulCheck.rows.length === 0) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Modul tujuan tidak ditemukan.',
+        });
+      }
     }
 
-    if (!(nextA <= 100 && nextA > nextB && nextB > nextC && nextC > 0)) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: 'Ambang batas skor harus memenuhi: 100 >= batas_skor_a > batas_skor_b > batas_skor_c > 0.',
-      });
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    if (idModulBaru !== null || judulBaru !== null) {
+      await client.query(
+        'CALL sp_ubah_challenge($1::int, $2::int, $3::varchar)',
+        [challengeId, idModulBaru, judulBaru]
+      );
     }
 
-    // Perbarui master challenge
-    const updateMasterRes = await client.query(
-      `UPDATE challenge
-       SET id_modul = $1, judul_challenge = $2, daftar_soal = $3::jsonb,
-           kunci_jawaban = $4::jsonb, batas_skor_a = $5, batas_skor_b = $6, batas_skor_c = $7
-       WHERE id_challenge = $8
-       RETURNING *`,
-      [
-        nextModul,
-        nextJudul,
-        JSON.stringify(nextSoal),
-        JSON.stringify(nextKunci),
-        nextA,
-        nextB,
-        nextC,
-        id,
-      ]
-    );
+    if (soalBaru !== null) {
+      const oldSoalRes = await client.query(
+        'SELECT id_soal FROM v_soal_challenge_dosen WHERE id_challenge = $1',
+        [challengeId]
+      );
+      for (const oldSoal of oldSoalRes.rows) {
+        await client.query('CALL sp_hapus_soal($1::int)', [oldSoal.id_soal]);
+      }
 
-    // Sinkronkan metadata pada baris pengerjaan mahasiswa yang terkait
-    await client.query(
-      `UPDATE challenge
-       SET id_modul = $1, judul_challenge = $2, daftar_soal = $3::jsonb,
-           kunci_jawaban = $4::jsonb, batas_skor_a = $5, batas_skor_b = $6, batas_skor_c = $7
-       WHERE id_modul = $8 AND id_dosen = $9 AND judul_challenge = $10 AND id_mhs IS NOT NULL`,
-      [
-        nextModul,
-        nextJudul,
-        JSON.stringify(nextSoal),
-        JSON.stringify(nextKunci),
-        nextA,
-        nextB,
-        nextC,
-        oldData.id_modul,
-        oldData.id_dosen,
-        oldData.judul_challenge,
-      ]
-    );
+      for (const s of soalBaru) {
+        await client.query(
+          `CALL sp_tambah_soal(
+             $1::int, $2::smallint, $3::text,
+             $4::varchar, $5::varchar, $6::varchar, $7::varchar,
+             $8::char(1), NULL
+           )`,
+          [
+            challengeId,
+            s.nomor_soal,
+            s.pertanyaan,
+            s.opsi_a,
+            s.opsi_b,
+            s.opsi_c,
+            s.opsi_d,
+            s.kunci_jawaban,
+          ]
+        );
+      }
+    }
 
     await client.query('COMMIT');
+
+    const [updatedMeta, updatedSoal] = await Promise.all([
+      pool.query(
+        `SELECT id_challenge, id_modul, judul_modul, nidn, nama_dosen, judul_challenge,
+                jumlah_soal, created_at, updated_at
+         FROM v_daftar_challenge
+         WHERE id_challenge = $1`,
+        [challengeId]
+      ),
+      pool.query(
+        `SELECT id_soal, id_challenge, nomor_soal, pertanyaan,
+                opsi_a, opsi_b, opsi_c, opsi_d, kunci_jawaban, created_at, updated_at
+         FROM v_soal_challenge_dosen
+         WHERE id_challenge = $1
+         ORDER BY nomor_soal ASC`,
+        [challengeId]
+      ),
+    ]);
 
     return res.status(200).json({
       status: 'success',
       message: 'Challenge berhasil diperbarui.',
-      data: updateMasterRes.rows[0],
+      data: {
+        ...updatedMeta.rows[0],
+        soal: updatedSoal.rows,
+      },
     });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackErr) {
+        console.error('Rollback updateChallenge error:', rollbackErr.message);
+      }
+    }
     console.error('updateChallenge error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memperbarui challenge.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal memperbarui challenge.',
+      message: mapped.message,
     });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 };
 
-// DELETE /api/challenges/:id (REQ-25 Delete Challenge oleh Dosen Pemilik)
+// DELETE /api/challenges/:id
 const deleteChallenge = async (req, res) => {
-  const client = await pool.connect();
+  const challengeId = parsePositiveInt(req.params.id);
+  if (!challengeId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID challenge tidak valid.',
+    });
+  }
+
   try {
-    const { id } = req.params;
-
-    await client.query('BEGIN');
-
-    const existingRes = await client.query(
-      'SELECT * FROM challenge WHERE id_challenge = $1 AND id_mhs IS NULL',
-      [id]
+    const existingRes = await pool.query(
+      'SELECT id_challenge, nidn FROM v_daftar_challenge WHERE id_challenge = $1',
+      [challengeId]
     );
     if (existingRes.rows.length === 0) {
-      await client.query('ROLLBACK');
       return res.status(404).json({
         status: 'error',
         message: 'Challenge tidak ditemukan.',
       });
     }
 
-    const oldData = existingRes.rows[0];
-    const dosenId = await getDosenIdByAkun(client, req.user.id_akun);
-
-    if (oldData.id_dosen !== dosenId) {
-      await client.query('ROLLBACK');
+    const dosenNidn = await getUserNomorInduk(req.user.id_akun, 'DOSEN');
+    if (!dosenNidn || dosenNidn !== existingRes.rows[0].nidn) {
       return res.status(403).json({
         status: 'error',
-        message: 'Anda hanya dapat menghapus challenge yang Anda buat sendiri.',
+        message: 'Anda hanya dapat menghapus challenge milik Anda sendiri.',
       });
     }
 
-    // Hapus master beserta seluruh riwayat pengerjaan mahasiswa untuk challenge ini
-    await client.query(
-      `DELETE FROM challenge
-       WHERE id_modul = $1 AND id_dosen = $2 AND judul_challenge = $3`,
-      [oldData.id_modul, oldData.id_dosen, oldData.judul_challenge]
-    );
-
-    await client.query('COMMIT');
+    await pool.query('CALL sp_hapus_challenge($1::int)', [challengeId]);
 
     return res.status(200).json({
       status: 'success',
       message: 'Challenge berhasil dihapus.',
     });
   } catch (err) {
-    await client.query('ROLLBACK');
     console.error('deleteChallenge error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal menghapus challenge.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal menghapus challenge.',
+      message: mapped.message,
     });
-  } finally {
-    client.release();
   }
 };
 
-// POST /api/challenges/:id/submit (REQ-26 & REQ-27 Attempt-Based Range Grading)
+// POST /api/challenges/:id/submit
 const submitChallenge = async (req, res) => {
-  const client = await pool.connect();
+  const challengeId = parsePositiveInt(req.params.id);
+  if (!challengeId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID challenge tidak valid.',
+    });
+  }
+
+  const body = req.body || {};
+  const daftarJawaban = body.jawaban;
+
+  if (!Array.isArray(daftarJawaban) || daftarJawaban.length === 0) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Format body wajib berisi array "jawaban" yang tidak kosong.',
+    });
+  }
+
   try {
-    const { id } = req.params;
-    const { jawaban } = req.body; // Array [{ id_soal: 1, jawaban_user: "A" }, ...]
-
-    if (!Array.isArray(jawaban) || jawaban.length === 0) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Jawaban soal wajib dikirimkan.',
-      });
-    }
-
-    await client.query('BEGIN');
-
-    const mhsId = await getMahasiswaIdByAkun(client, req.user.id_akun);
-    if (!mhsId) {
-      await client.query('ROLLBACK');
+    const mhsNim = await getUserNomorInduk(req.user.id_akun, 'MAHASISWA');
+    if (!mhsNim) {
       return res.status(403).json({
         status: 'error',
-        message: 'Profil mahasiswa tidak valid.',
+        message: 'Data mahasiswa tidak ditemukan.',
       });
     }
 
-    // 1. Ambil master challenge
-    const masterRes = await client.query(
-      'SELECT * FROM challenge WHERE id_challenge = $1 AND id_mhs IS NULL',
-      [id]
+    const challengeRes = await pool.query(
+      'SELECT id_challenge, judul_challenge FROM v_daftar_challenge WHERE id_challenge = $1',
+      [challengeId]
     );
-    if (masterRes.rows.length === 0) {
-      await client.query('ROLLBACK');
+    if (challengeRes.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
         message: 'Challenge tidak ditemukan.',
       });
     }
 
-    const master = masterRes.rows[0];
-    const daftarSoal = master.daftar_soal || [];
-    const kunciJawaban = master.kunci_jawaban || [];
+    const soalRes = await pool.query(
+      `SELECT id_soal, kunci_jawaban
+       FROM v_soal_challenge_dosen
+       WHERE id_challenge = $1
+       ORDER BY nomor_soal ASC`,
+      [challengeId]
+    );
 
-    if (jawaban.length < daftarSoal.length) {
-      await client.query('ROLLBACK');
+    if (soalRes.rows.length === 0) {
       return res.status(400).json({
         status: 'error',
-        message: 'Jawaban belum lengkap. Pastikan seluruh soal telah dijawab.',
+        message: 'Challenge ini belum memiliki soal.',
       });
     }
 
-    // 2. Hitung skor mentah berdasarkan bobot soal
-    const userAnswerMap = new Map(
-      jawaban.map((item) => [String(item.id_soal), String(item.jawaban_user).trim().toUpperCase()])
-    );
-    const keyMap = new Map(
-      kunciJawaban.map((item) => [String(item.id_soal), String(item.jawaban_benar).trim().toUpperCase()])
-    );
+    const kunciMap = new Map(soalRes.rows.map((r) => [r.id_soal, r.kunci_jawaban]));
+    const answeredIds = new Set();
+    let jumlahBenar = 0;
 
-    let totalBobot = 0;
-    let earnedBobot = 0;
+    for (let i = 0; i < daftarJawaban.length; i++) {
+      const item = daftarJawaban[i];
+      if (!item || typeof item !== 'object') {
+        return res.status(400).json({
+          status: 'error',
+          message: `Item jawaban ke-${i + 1} tidak valid.`,
+        });
+      }
 
-    for (const soal of daftarSoal) {
-      const soalId = String(soal.id_soal);
-      const bobot = Number(soal.bobot) > 0 ? Number(soal.bobot) : 1;
-      totalBobot += bobot;
+      const idSoal = parsePositiveInt(item.id_soal);
+      if (!idSoal || !kunciMap.has(idSoal)) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Item jawaban ke-${i + 1}: id_soal tidak ditemukan pada challenge ini.`,
+        });
+      }
 
-      const userAns = userAnswerMap.get(soalId);
-      const correctAns = keyMap.get(soalId);
+      if (answeredIds.has(idSoal)) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Jawaban untuk id_soal ${idSoal} dikirim lebih dari satu kali.`,
+        });
+      }
+      answeredIds.add(idSoal);
 
-      if (userAns && correctAns && userAns === correctAns) {
-        earnedBobot += bobot;
+      const pilihan = typeof item.jawaban === 'string'
+        ? item.jawaban.trim().toUpperCase()
+        : '';
+      if (!VALID_KUNCI.includes(pilihan)) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Item jawaban ke-${i + 1}: pilihan jawaban wajib A, B, C, atau D.`,
+        });
+      }
+
+      if (pilihan === kunciMap.get(idSoal)) {
+        jumlahBenar += 1;
       }
     }
 
-    const skorMentah = totalBobot > 0 ? (earnedBobot / totalBobot) * 100 : 0;
+    const totalSoal = soalRes.rows.length;
+    const skorMentah = Number(((jumlahBenar / totalSoal) * 100).toFixed(2));
 
-    // 3. Cek apakah mahasiswa sudah pernah mengerjakan challenge ini sebelumnya
-    const existingAttemptRes = await client.query(
-      `SELECT id_challenge, jumlah_percobaan
-       FROM challenge
-       WHERE id_modul = $1 AND id_dosen = $2 AND judul_challenge = $3 AND id_mhs = $4
-       FOR UPDATE`,
-      [master.id_modul, master.id_dosen, master.judul_challenge, mhsId]
+    // Trigger DB otomatis menghitung jumlah_percobaan, skor_akhir (penalti), dan predikat
+    const spRes = await pool.query(
+      'CALL sp_submit_hasil_challenge($1::int, $2::varchar, $3::decimal(5,2), NULL, NULL, NULL)',
+      [challengeId, mhsNim, skorMentah]
     );
 
-    const prevAttempts =
-      existingAttemptRes.rows.length > 0 ? existingAttemptRes.rows[0].jumlah_percobaan : 0;
-    const nextAttempt = prevAttempts + 1;
+    const hasilViewRes = await pool.query(
+      `SELECT id_hasil, skor_mentah, skor_akhir, jumlah_percobaan,
+              predikat, bobot_nilai, submitted_at, updated_at
+       FROM v_progres_challenge
+       WHERE id_challenge = $1 AND nim = $2`,
+      [challengeId, mhsNim]
+    );
 
-    // 4. Jalankan Attempt-Based Range Grading
-    const grading = calculateAttemptBasedGrade({
-      skorMentah,
-      jumlahPercobaan: nextAttempt,
-      batasA: master.batas_skor_a,
-      batasB: master.batas_skor_b,
-      batasC: master.batas_skor_c,
-    });
-
-    let savedRecord;
-    if (existingAttemptRes.rows.length > 0) {
-      const updateRes = await client.query(
-        `UPDATE challenge
-         SET skor_mentah = $1,
-             skor_akhir = $2,
-             jumlah_percobaan = $3,
-             predikat = $4,
-             submitted_at = CURRENT_TIMESTAMP
-         WHERE id_challenge = $5
-         RETURNING id_challenge, id_modul, id_mhs, judul_challenge,
-                   skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at`,
-        [
-          grading.skor_mentah,
-          grading.skor_akhir,
-          nextAttempt,
-          grading.predikat,
-          existingAttemptRes.rows[0].id_challenge,
-        ]
-      );
-      savedRecord = updateRes.rows[0];
-    } else {
-      const insertRes = await client.query(
-        `INSERT INTO challenge (
-           id_modul, id_dosen, id_mhs, judul_challenge,
-           daftar_soal, kunci_jawaban, batas_skor_a, batas_skor_b, batas_skor_c,
-           skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at
-         )
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
-         RETURNING id_challenge, id_modul, id_mhs, judul_challenge,
-                   skor_mentah, skor_akhir, jumlah_percobaan, predikat, submitted_at`,
-        [
-          master.id_modul,
-          master.id_dosen,
-          mhsId,
-          master.judul_challenge,
-          JSON.stringify(master.daftar_soal),
-          JSON.stringify(master.kunci_jawaban),
-          master.batas_skor_a,
-          master.batas_skor_b,
-          master.batas_skor_c,
-          grading.skor_mentah,
-          grading.skor_akhir,
-          nextAttempt,
-          grading.predikat,
-        ]
-      );
-      savedRecord = insertRes.rows[0];
-    }
-
-    await client.query('COMMIT');
+    const outRow = spRes.rows[0] || {};
+    const hasilFinal = formatHasilRow(hasilViewRes.rows[0]) || {
+      skor_mentah: skorMentah,
+      skor_akhir: Number(outRow.p_skor_akhir),
+      jumlah_percobaan: Number(outRow.p_jumlah_percobaan),
+      predikat: outRow.p_predikat,
+      label_predikat: LABEL_PREDIKAT[outRow.p_predikat] || null,
+    };
 
     return res.status(200).json({
       status: 'success',
-      message: 'Challenge selesai dinilai.',
+      message: 'Jawaban challenge berhasil dikirim dan dinilai.',
       data: {
-        ...savedRecord,
-        is_first_attempt_a: grading.is_first_attempt_a,
+        id_challenge: challengeId,
+        judul_challenge: challengeRes.rows[0].judul_challenge,
+        nim: mhsNim,
+        total_soal: totalSoal,
+        jumlah_benar: jumlahBenar,
+        ...hasilFinal,
       },
     });
   } catch (err) {
-    await client.query('ROLLBACK');
     console.error('submitChallenge error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal mengirim jawaban challenge.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal memproses pengiriman jawaban challenge.',
+      message: mapped.message,
     });
-  } finally {
-    client.release();
   }
 };
 

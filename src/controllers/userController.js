@@ -1,101 +1,174 @@
 const bcrypt = require('bcryptjs');
 const pool = require('../config/db');
+const { mapPgError } = require('../utils/pgErrorHelper');
 
-// Helper: Ambil id_tu milik Admin yang sedang login
-const getAdminTuId = async (client, id_akun) => {
-  const res = await client.query('SELECT id_tu FROM tu WHERE id_akun = $1', [id_akun]);
-  return res.rows[0]?.id_tu || null;
+const VALID_ROLES = ['ADMIN', 'DOSEN', 'MAHASISWA'];
+const EMAIL_REGEX = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const NAMA_REGEX = /^[A-Za-z]+( [A-Za-z]+)*$/;
+const ANGKA_REGEX = /^[0-9]+$/;
+const KELAS_REGEX = /^[A-Z]$/;
+
+const MAX_LENGTH_BY_ROLE = {
+  ADMIN: { field: 'nip', label: 'NIP', max: 18 },
+  DOSEN: { field: 'nidn', label: 'NIDN', max: 10 },
+  MAHASISWA: { field: 'nim', label: 'NIM', max: 11 },
 };
 
-// GET /api/users?search=...&role=... (REQ-07 Read & REQ-08 Search)
+const parsePositiveInt = (raw) => {
+  const num = Number(raw);
+  return Number.isInteger(num) && num > 0 ? num : null;
+};
+
+const getAdminNip = async (idAkunAdmin) => {
+  const res = await pool.query(
+    `SELECT nomor_induk
+     FROM v_profil_pengguna
+     WHERE id_akun = $1 AND role = 'ADMIN'`,
+    [idAkunAdmin]
+  );
+  return res.rows[0]?.nomor_induk || null;
+};
+
+const extractRoleFields = (body, role) => {
+  if (role === 'ADMIN') {
+    return {
+      rawNomor: body.nip,
+      rawNama: body.nama_tu,
+      rawKelas: undefined,
+      nomorField: 'nip',
+      nomorLabel: 'NIP',
+      namaLabel: 'Nama TU',
+    };
+  }
+  if (role === 'DOSEN') {
+    return {
+      rawNomor: body.nidn,
+      rawNama: body.nama_dosen,
+      rawKelas: undefined,
+      nomorField: 'nidn',
+      nomorLabel: 'NIDN',
+      namaLabel: 'Nama Dosen',
+    };
+  }
+  return {
+    rawNomor: body.nim,
+    rawNama: body.nama_mhs,
+    rawKelas: body.kelas,
+    nomorField: 'nim',
+    nomorLabel: 'NIM',
+    namaLabel: 'Nama Mahasiswa',
+  };
+};
+
+const validateNomorInduk = (rawValue, role) => {
+  const config = MAX_LENGTH_BY_ROLE[role];
+  if (typeof rawValue !== 'string' || rawValue.trim() === '') {
+    return { error: `${config.label} wajib diisi.` };
+  }
+  const clean = rawValue.trim();
+  if (!ANGKA_REGEX.test(clean)) {
+    return { error: `${config.label} hanya boleh berisi angka.` };
+  }
+  if (clean.length > config.max) {
+    return { error: `${config.label} maksimal ${config.max} digit.` };
+  }
+  return { value: clean };
+};
+
+const validateNama = (rawValue, label) => {
+  if (typeof rawValue !== 'string' || rawValue.trim() === '') {
+    return { error: `${label} wajib diisi.` };
+  }
+  const clean = rawValue.trim();
+  if (!NAMA_REGEX.test(clean)) {
+    return { error: `${label} hanya boleh berisi huruf dan spasi tunggal (tanpa angka/simbol).` };
+  }
+  if (clean.length > 100) {
+    return { error: `${label} maksimal 100 karakter.` };
+  }
+  return { value: clean };
+};
+
+const validateKelas = (rawValue) => {
+  if (typeof rawValue !== 'string' || rawValue.trim() === '') {
+    return { error: 'Kelas wajib diisi.' };
+  }
+  const clean = rawValue.trim().toUpperCase();
+  if (!KELAS_REGEX.test(clean)) {
+    return { error: 'Kelas hanya boleh berupa 1 huruf abjad (A-Z).' };
+  }
+  return { value: clean };
+};
+
+// GET /api/users?search=...&role=...
 const getAllUsers = async (req, res) => {
   try {
-    const { search = '', role = '' } = req.query;
-    const conditions = [];
-    const values = [];
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const roleRaw = typeof req.query.role === 'string' ? req.query.role.trim().toUpperCase() : '';
 
-    if (role && ['ADMIN', 'DOSEN', 'MAHASISWA'].includes(role.toUpperCase())) {
-      values.push(role.toUpperCase());
-      conditions.push(`a.role = $${values.length}`);
+    const conditions = [];
+    const params = [];
+
+    if (roleRaw) {
+      if (!VALID_ROLES.includes(roleRaw)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Filter role tidak valid. Gunakan ADMIN, DOSEN, atau MAHASISWA.',
+        });
+      }
+      params.push(roleRaw);
+      conditions.push(`role = $${params.length}`);
     }
 
-    if (search.trim() !== '') {
-      values.push(`%${search.trim()}%`);
-      const idx = values.length;
-      conditions.push(`(
-        a.email ILIKE $${idx} OR
-        t.nama_tu ILIKE $${idx} OR t.nip ILIKE $${idx} OR
-        d.nama_dosen ILIKE $${idx} OR d.nidn ILIKE $${idx} OR
-        m.nama_mhs ILIKE $${idx} OR m.nim ILIKE $${idx} OR m.kelas ILIKE $${idx}
-      )`);
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(email ILIKE $${idx} OR nama_lengkap ILIKE $${idx} OR nomor_induk ILIKE $${idx})`
+      );
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-    const query = `
-      SELECT
-        a.id_akun,
-        a.id_tu AS created_by_tu,
-        a.email,
-        a.role,
-        a.created_at,
-        a.updated_at,
-        COALESCE(t.nama_tu, d.nama_dosen, m.nama_mhs) AS nama_lengkap,
-        COALESCE(t.nip, d.nidn, m.nim) AS nomor_induk,
-        t.id_tu,
-        d.id_dosen,
-        m.id_mhs,
-        m.kelas
-      FROM akun a
-      LEFT JOIN tu t ON t.id_akun = a.id_akun
-      LEFT JOIN dosen d ON d.id_akun = a.id_akun
-      LEFT JOIN mahasiswa m ON m.id_akun = a.id_akun
-      ${whereClause}
-      ORDER BY a.id_akun ASC
-    `;
-
-    const result = await pool.query(query, values);
+    const result = await pool.query(
+      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
+       FROM v_profil_pengguna
+       ${whereClause}
+       ORDER BY id_akun DESC`,
+      params
+    );
 
     return res.status(200).json({
       status: 'success',
-      total: result.rows.length,
       data: result.rows,
     });
   } catch (err) {
     console.error('getAllUsers error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat daftar pengguna.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil daftar pengguna.',
+      message: mapped.message,
     });
   }
 };
 
 // GET /api/users/:id
 const getUserById = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const query = `
-      SELECT
-        a.id_akun,
-        a.id_tu AS created_by_tu,
-        a.email,
-        a.role,
-        a.created_at,
-        a.updated_at,
-        COALESCE(t.nama_tu, d.nama_dosen, m.nama_mhs) AS nama_lengkap,
-        COALESCE(t.nip, d.nidn, m.nim) AS nomor_induk,
-        t.id_tu,
-        d.id_dosen,
-        m.id_mhs,
-        m.kelas
-      FROM akun a
-      LEFT JOIN tu t ON t.id_akun = a.id_akun
-      LEFT JOIN dosen d ON d.id_akun = a.id_akun
-      LEFT JOIN mahasiswa m ON m.id_akun = a.id_akun
-      WHERE a.id_akun = $1
-    `;
+  const userId = parsePositiveInt(req.params.id);
+  if (!userId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID pengguna tidak valid.',
+    });
+  }
 
-    const result = await pool.query(query, [id]);
+  try {
+    const result = await pool.query(
+      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
+       FROM v_profil_pengguna
+       WHERE id_akun = $1`,
+      [userId]
+    );
+
     if (result.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
@@ -109,284 +182,272 @@ const getUserById = async (req, res) => {
     });
   } catch (err) {
     console.error('getUserById error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat detail pengguna.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil detail pengguna.',
+      message: mapped.message,
     });
   }
 };
 
-// POST /api/users (REQ-09 Create Pengguna Terpusat oleh Admin)
+// POST /api/users
 const createUser = async (req, res) => {
-  const client = await pool.connect();
   try {
-    const { email, password, role, nip, nama_tu, nidn, nama_dosen, nim, nama_mhs, kelas } = req.body;
-    const normalizedRole = role ? role.toUpperCase() : '';
+    const body = req.body || {};
+    const emailRaw = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const passwordRaw = typeof body.password === 'string' ? body.password : '';
+    const roleClean = typeof body.role === 'string' ? body.role.trim().toUpperCase() : '';
 
-    if (!email || !password || !['ADMIN', 'DOSEN', 'MAHASISWA'].includes(normalizedRole)) {
+    if (!emailRaw || !EMAIL_REGEX.test(emailRaw) || emailRaw.length > 100) {
       return res.status(400).json({
         status: 'error',
-        message: 'Email, password, dan role (ADMIN, DOSEN, atau MAHASISWA) wajib diisi.',
+        message: 'Email wajib diisi dengan format valid (maksimal 100 karakter).',
       });
     }
 
-    // Validasi atribut spesifik tiap peran sesuai Kamus Data
-    if (normalizedRole === 'ADMIN' && (!nip || !nama_tu)) {
+    if (!passwordRaw || passwordRaw.trim().length === 0) {
       return res.status(400).json({
         status: 'error',
-        message: 'Untuk peran ADMIN, NIP dan nama_tu wajib diisi.',
-      });
-    }
-    if (normalizedRole === 'DOSEN' && (!nidn || !nama_dosen)) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Untuk peran DOSEN, NIDN dan nama_dosen wajib diisi.',
-      });
-    }
-    if (normalizedRole === 'MAHASISWA' && (!nim || !nama_mhs || !kelas)) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Untuk peran MAHASISWA, NIM, nama_mhs, dan kelas wajib diisi.',
+        message: 'Password wajib diisi dan tidak boleh hanya spasi.',
       });
     }
 
-    await client.query('BEGIN');
+    if (passwordRaw.length < 6) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Password minimal 6 karakter.',
+      });
+    }
 
-    const adminTuId = await getAdminTuId(client, req.user.id_akun);
-    if (!adminTuId) {
-      await client.query('ROLLBACK');
+    if (!VALID_ROLES.includes(roleClean)) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Role tidak valid. Gunakan ADMIN, DOSEN, atau MAHASISWA.',
+      });
+    }
+
+    const fields = extractRoleFields(body, roleClean);
+    const nomorRes = validateNomorInduk(fields.rawNomor, roleClean);
+    if (nomorRes.error) {
+      return res.status(400).json({ status: 'error', message: nomorRes.error });
+    }
+
+    const namaRes = validateNama(fields.rawNama, fields.namaLabel);
+    if (namaRes.error) {
+      return res.status(400).json({ status: 'error', message: namaRes.error });
+    }
+
+    let kelasClean = null;
+    if (roleClean === 'MAHASISWA') {
+      const kelasRes = validateKelas(fields.rawKelas);
+      if (kelasRes.error) {
+        return res.status(400).json({ status: 'error', message: kelasRes.error });
+      }
+      kelasClean = kelasRes.value;
+    }
+
+    // Ambil NIP terbaru Admin pembuat dari VIEW (bukan langsung dari claim JWT lama)
+    const adminNip = await getAdminNip(req.user.id_akun);
+    if (!adminNip) {
       return res.status(403).json({
         status: 'error',
-        message: 'Profil Tata Usaha (Admin) tidak valid.',
+        message: 'Data Admin (TU) pembuat tidak ditemukan.',
       });
     }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const passwordHash = await bcrypt.hash(passwordRaw, 10);
 
-    // 1. Insert ke tabel akun
-    const akunRes = await client.query(
-      `INSERT INTO akun (id_tu, email, password, role)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id_akun, email, role, created_at`,
-      [adminTuId, email.trim(), hashedPassword, normalizedRole]
+    const spResult = await pool.query(
+      'CALL sp_tambah_pengguna($1, $2, $3, $4, $5, $6, $7, NULL)',
+      [adminNip, emailRaw, passwordHash, roleClean, nomorRes.value, namaRes.value, kelasClean]
     );
-    const newAkun = akunRes.rows[0];
 
-    // 2. Insert ke tabel profil sesuai peran
-    let profileData = null;
-    if (normalizedRole === 'ADMIN') {
-      const tuRes = await client.query(
-        `INSERT INTO tu (id_akun, nip, nama_tu)
-         VALUES ($1, $2, $3)
-         RETURNING id_tu, nip, nama_tu`,
-        [newAkun.id_akun, nip.trim(), nama_tu.trim()]
-      );
-      profileData = tuRes.rows[0];
-    } else if (normalizedRole === 'DOSEN') {
-      const dosenRes = await client.query(
-        `INSERT INTO dosen (id_akun, nidn, nama_dosen)
-         VALUES ($1, $2, $3)
-         RETURNING id_dosen, nidn, nama_dosen`,
-        [newAkun.id_akun, nidn.trim(), nama_dosen.trim()]
-      );
-      profileData = dosenRes.rows[0];
-    } else if (normalizedRole === 'MAHASISWA') {
-      // id_dosen otomatis terisi DEFAULT 1 oleh PostgreSQL
-      const mhsRes = await client.query(
-        `INSERT INTO mahasiswa (id_akun, nim, nama_mhs, kelas)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id_mhs, id_dosen, nim, nama_mhs, kelas`,
-        [newAkun.id_akun, nim.trim(), nama_mhs.trim(), kelas.trim()]
-      );
-      profileData = mhsRes.rows[0];
-    }
-
-    await client.query('COMMIT');
+    const newIdAkun = spResult.rows[0]?.p_id_akun;
+    const createdRes = await pool.query(
+      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
+       FROM v_profil_pengguna
+       WHERE id_akun = $1`,
+      [newIdAkun]
+    );
 
     return res.status(201).json({
       status: 'success',
       message: 'Data pengguna berhasil ditambahkan.',
-      data: {
-        ...newAkun,
-        profile: profileData,
-      },
+      data: createdRes.rows[0] || { id_akun: newIdAkun },
     });
   } catch (err) {
-    await client.query('ROLLBACK');
-    if (err.code === '23505') {
-      return res.status(409).json({
-        status: 'error',
-        message: 'Email atau nomor induk (NIP/NIDN/NIM) sudah terdaftar.',
-      });
-    }
     console.error('createUser error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal menambahkan data pengguna.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal menambahkan data pengguna.',
+      message: mapped.message,
     });
-  } finally {
-    client.release();
   }
 };
 
-// PUT /api/users/:id (REQ-10 Update Profil & Hak Akses Peran)
+// PUT /api/users/:id
 const updateUser = async (req, res) => {
-  const client = await pool.connect();
+  const userId = parsePositiveInt(req.params.id);
+  if (!userId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID pengguna tidak valid.',
+    });
+  }
+
   try {
-    const { id } = req.params;
-    const { email, password, role, nip, nama_tu, nidn, nama_dosen, nim, nama_mhs, kelas } = req.body;
-
-    await client.query('BEGIN');
-
-    const existingRes = await client.query(
-      'SELECT id_akun, email, role FROM akun WHERE id_akun = $1',
-      [id]
+    const existingRes = await pool.query(
+      `SELECT id_akun, role
+       FROM v_profil_pengguna
+       WHERE id_akun = $1`,
+      [userId]
     );
+
     if (existingRes.rows.length === 0) {
-      await client.query('ROLLBACK');
       return res.status(404).json({
         status: 'error',
         message: 'Pengguna tidak ditemukan.',
       });
     }
 
-    const existingUser = existingRes.rows[0];
-    const targetRole = role ? role.toUpperCase() : existingUser.role;
+    const body = req.body || {};
+    const roleLama = existingRes.rows[0].role;
+    const roleInput =
+      body.role !== undefined && body.role !== null && String(body.role).trim() !== ''
+        ? String(body.role).trim().toUpperCase()
+        : roleLama;
 
-    if (!['ADMIN', 'DOSEN', 'MAHASISWA'].includes(targetRole)) {
-      await client.query('ROLLBACK');
+    if (!VALID_ROLES.includes(roleInput)) {
       return res.status(400).json({
         status: 'error',
-        message: 'Role tidak valid. Pilih ADMIN, DOSEN, atau MAHASISWA.',
+        message: 'Role tidak valid. Gunakan ADMIN, DOSEN, atau MAHASISWA.',
       });
     }
 
-    // Update tabel akun (password hanya diperbarui jika diisi)
-    if (password && password.trim() !== '') {
-      const hashedPassword = await bcrypt.hash(password, 10);
-      await client.query(
-        'UPDATE akun SET email = COALESCE($1, email), password = $2, role = $3 WHERE id_akun = $4',
-        [email ? email.trim() : null, hashedPassword, targetRole, id]
-      );
-    } else {
-      await client.query(
-        'UPDATE akun SET email = COALESCE($1, email), role = $2 WHERE id_akun = $3',
-        [email ? email.trim() : null, targetRole, id]
-      );
+    const isRoleBerubah = roleInput !== roleLama;
+
+    // Email opsional saat edit; jika dikirim tidak boleh kosong/invalid
+    let emailClean = null;
+    if (body.email !== undefined && body.email !== null) {
+      if (typeof body.email !== 'string' || body.email.trim() === '') {
+        return res.status(400).json({ status: 'error', message: 'Email tidak boleh kosong.' });
+      }
+      const trimmedEmail = body.email.trim().toLowerCase();
+      if (!EMAIL_REGEX.test(trimmedEmail) || trimmedEmail.length > 100) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Format email tidak valid (maksimal 100 karakter).',
+        });
+      }
+      emailClean = trimmedEmail;
     }
 
-    // Jika role berubah, hapus profil lama lalu buat profil baru
-    if (targetRole !== existingUser.role) {
-      if (existingUser.role === 'ADMIN') await client.query('DELETE FROM tu WHERE id_akun = $1', [id]);
-      if (existingUser.role === 'DOSEN') await client.query('DELETE FROM dosen WHERE id_akun = $1', [id]);
-      if (existingUser.role === 'MAHASISWA') await client.query('DELETE FROM mahasiswa WHERE id_akun = $1', [id]);
-
-      if (targetRole === 'ADMIN') {
-        if (!nip || !nama_tu) throw new Error('VALIDATION_ADMIN');
-        await client.query('INSERT INTO tu (id_akun, nip, nama_tu) VALUES ($1, $2, $3)', [id, nip.trim(), nama_tu.trim()]);
-      } else if (targetRole === 'DOSEN') {
-        if (!nidn || !nama_dosen) throw new Error('VALIDATION_DOSEN');
-        await client.query('INSERT INTO dosen (id_akun, nidn, nama_dosen) VALUES ($1, $2, $3)', [id, nidn.trim(), nama_dosen.trim()]);
-      } else if (targetRole === 'MAHASISWA') {
-        if (!nim || !nama_mhs || !kelas) throw new Error('VALIDATION_MHS');
-        await client.query('INSERT INTO mahasiswa (id_akun, nim, nama_mhs, kelas) VALUES ($1, $2, $3, $4)', [id, nim.trim(), nama_mhs.trim(), kelas.trim()]);
+    // Password opsional saat edit; jika "" atau tidak dikirim, biarkan password lama
+    let passwordHash = null;
+    if (body.password !== undefined && body.password !== null && body.password !== '') {
+      if (typeof body.password !== 'string' || body.password.trim().length === 0) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Password tidak boleh hanya spasi.',
+        });
       }
-    } else {
-      // Role tetap sama: perbarui atribut pada tabel profil terkait
-      if (targetRole === 'ADMIN') {
-        await client.query(
-          'UPDATE tu SET nip = COALESCE($1, nip), nama_tu = COALESCE($2, nama_tu) WHERE id_akun = $3',
-          [nip ? nip.trim() : null, nama_tu ? nama_tu.trim() : null, id]
-        );
-      } else if (targetRole === 'DOSEN') {
-        await client.query(
-          'UPDATE dosen SET nidn = COALESCE($1, nidn), nama_dosen = COALESCE($2, nama_dosen) WHERE id_akun = $3',
-          [nidn ? nidn.trim() : null, nama_dosen ? nama_dosen.trim() : null, id]
-        );
-      } else if (targetRole === 'MAHASISWA') {
-        await client.query(
-          'UPDATE mahasiswa SET nim = COALESCE($1, nim), nama_mhs = COALESCE($2, nama_mhs), kelas = COALESCE($3, kelas) WHERE id_akun = $4',
-          [nim ? nim.trim() : null, nama_mhs ? nama_mhs.trim() : null, kelas ? kelas.trim() : null, id]
-        );
+      if (body.password.length < 6) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Password minimal 6 karakter.',
+        });
       }
+      passwordHash = await bcrypt.hash(body.password, 10);
     }
 
-    await client.query('COMMIT');
+    const fields = extractRoleFields(body, roleInput);
+
+    // Jika role diubah, seluruh field profil role baru wajib diisi
+    let nomorIndukClean = null;
+    if (isRoleBerubah || (fields.rawNomor !== undefined && fields.rawNomor !== null)) {
+      const nomorRes = validateNomorInduk(fields.rawNomor, roleInput);
+      if (nomorRes.error) {
+        return res.status(400).json({ status: 'error', message: nomorRes.error });
+      }
+      nomorIndukClean = nomorRes.value;
+    }
+
+    let namaLengkapClean = null;
+    if (isRoleBerubah || (fields.rawNama !== undefined && fields.rawNama !== null)) {
+      const namaRes = validateNama(fields.rawNama, fields.namaLabel);
+      if (namaRes.error) {
+        return res.status(400).json({ status: 'error', message: namaRes.error });
+      }
+      namaLengkapClean = namaRes.value;
+    }
+
+    let kelasClean = null;
+    if (
+      roleInput === 'MAHASISWA' &&
+      (isRoleBerubah || (fields.rawKelas !== undefined && fields.rawKelas !== null))
+    ) {
+      const kelasRes = validateKelas(fields.rawKelas);
+      if (kelasRes.error) {
+        return res.status(400).json({ status: 'error', message: kelasRes.error });
+      }
+      kelasClean = kelasRes.value;
+    }
+
+    await pool.query('CALL sp_ubah_pengguna($1, $2, $3, $4, $5, $6, $7)', [
+      userId,
+      emailClean,
+      passwordHash,
+      roleInput,
+      nomorIndukClean,
+      namaLengkapClean,
+      kelasClean,
+    ]);
+
+    const updatedRes = await pool.query(
+      `SELECT id_akun, nip_tu, email, role, nama_lengkap, nomor_induk, kelas, created_at, updated_at
+       FROM v_profil_pengguna
+       WHERE id_akun = $1`,
+      [userId]
+    );
 
     return res.status(200).json({
       status: 'success',
       message: 'Data pengguna berhasil diperbarui.',
+      data: updatedRes.rows[0],
     });
   } catch (err) {
-    await client.query('ROLLBACK');
-    if (err.message === 'VALIDATION_ADMIN' || err.message === 'VALIDATION_DOSEN' || err.message === 'VALIDATION_MHS') {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Lengkapi seluruh atribut profil (NIP/NIDN/NIM, nama, dan kelas) saat mengubah peran pengguna.',
-      });
-    }
-    if (err.code === '23505') {
-      return res.status(409).json({
-        status: 'error',
-        message: 'Email atau nomor induk (NIP/NIDN/NIM) sudah digunakan akun lain.',
-      });
-    }
-    if (err.code === '23503') {
-      return res.status(409).json({
-        status: 'error',
-        message: 'Peran tidak dapat diubah karena profil lama masih terhubung dengan modul, challenge, atau akun lain.',
-      });
-    }
     console.error('updateUser error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memperbarui data pengguna.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal memperbarui data pengguna.',
+      message: mapped.message,
     });
-  } finally {
-    client.release();
   }
 };
 
-// DELETE /api/users/:id (REQ-11 Delete Pengguna & Pencegahan Hapus Akun Aktif)
+// DELETE /api/users/:id
 const deleteUser = async (req, res) => {
+  const userId = parsePositiveInt(req.params.id);
+  if (!userId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID pengguna tidak valid.',
+    });
+  }
+
   try {
-    const { id } = req.params;
-
-    if (parseInt(id, 10) === req.user.id_akun) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Anda tidak dapat menghapus akun Anda sendiri yang sedang aktif digunakan.',
-      });
-    }
-
-    const result = await pool.query(
-      'DELETE FROM akun WHERE id_akun = $1 RETURNING id_akun, email, role',
-      [id]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({
-        status: 'error',
-        message: 'Pengguna tidak ditemukan.',
-      });
-    }
+    await pool.query('CALL sp_hapus_pengguna($1, $2)', [userId, req.user.id_akun]);
 
     return res.status(200).json({
       status: 'success',
       message: 'Data pengguna berhasil dihapus.',
-      data: result.rows[0],
     });
   } catch (err) {
-    if (err.code === '23503') {
-      return res.status(409).json({
-        status: 'error',
-        message: 'Pengguna tidak dapat dihapus karena masih memiliki data terkait (akun kelolaan, modul, atau challenge).',
-      });
-    }
     console.error('deleteUser error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal menghapus data pengguna.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal menghapus data pengguna.',
+      message: mapped.message,
     });
   }
 };

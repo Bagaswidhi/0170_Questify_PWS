@@ -1,98 +1,142 @@
 const fs = require('fs');
 const path = require('path');
 const pool = require('../config/db');
+const { mapPgError } = require('../utils/pgErrorHelper');
 
-// Helper: Hapus file fisik di disk secara aman jika gagal validasi / update / delete
-const deletePhysicalFile = async (relativePath) => {
-  if (!relativePath) return;
+const PG_INT_MAX = 2147483647;
+const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const UPLOAD_DIR = path.resolve(PROJECT_ROOT, 'uploads');
+
+const parsePositiveInt = (raw) => {
+  const num = Number(raw);
+  return Number.isInteger(num) && num > 0 && num <= PG_INT_MAX ? num : null;
+};
+
+const getDosenNidn = async (idAkunDosen) => {
+  const res = await pool.query(
+    `SELECT nomor_induk
+     FROM v_profil_pengguna
+     WHERE id_akun = $1 AND role = 'DOSEN'`,
+    [idAkunDosen]
+  );
+  return res.rows[0]?.nomor_induk || null;
+};
+
+const sanitizePdfDisplayName = (originalName) => {
+  const base = path.basename(String(originalName || 'modul.pdf')).trim();
+  const withoutExt = base.replace(/\.pdf$/i, '').trim() || 'modul';
+  const truncatedBase = withoutExt.slice(0, 96).trim() || 'modul'; // total maks 100 char
+  return `${truncatedBase}.pdf`;
+};
+
+const buildRelativeFilePath = (filename) => {
+  // Selalu pakai slash '/' agar portabel antara Windows & Linux
+  return path.posix.join('uploads', path.basename(filename));
+};
+
+const resolveSafeUploadPath = (relativePath) => {
+  if (!relativePath || typeof relativePath !== 'string') return null;
+  const normalized = path.resolve(PROJECT_ROOT, relativePath);
+  if (!normalized.startsWith(UPLOAD_DIR + path.sep)) {
+    return null;
+  }
+  return normalized;
+};
+
+const isValidPdfFile = (absPath) => {
+  let fd;
   try {
-    const fullPath = path.join(__dirname, '../../', relativePath);
-    await fs.promises.unlink(fullPath);
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      console.error('Gagal menghapus file fisik:', err);
-    }
+    fd = fs.openSync(absPath, 'r');
+    const buffer = Buffer.alloc(5);
+    const bytesRead = fs.readSync(fd, buffer, 0, 5, 0);
+    return bytesRead === 5 && buffer.toString('ascii') === '%PDF-';
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 };
 
-// Helper: Ambil id_dosen berdasarkan id_akun dari token JWT
-const getDosenIdByAkun = async (id_akun) => {
-  const res = await pool.query('SELECT id_dosen FROM dosen WHERE id_akun = $1', [id_akun]);
-  return res.rows[0]?.id_dosen || null;
+const safeUnlink = (absPath) => {
+  if (!absPath) return;
+  try {
+    if (fs.existsSync(absPath)) {
+      fs.unlinkSync(absPath);
+    }
+  } catch (err) {
+    console.error('Gagal menghapus file fisik:', absPath, err.message);
+  }
 };
 
-// GET /api/moduls?search=... (REQ-13 Read & REQ-14 Real-time Search)
+// GET /api/moduls?search=...&nidn=...
 const getAllModuls = async (req, res) => {
   try {
-    const { search = '' } = req.query;
-    const values = [];
-    let whereClause = '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const nidn = typeof req.query.nidn === 'string' ? req.query.nidn.trim() : '';
 
-    if (search.trim() !== '') {
-      values.push(`%${search.trim()}%`);
-      whereClause = 'WHERE m.judul_modul ILIKE $1 OR m.deskripsi ILIKE $1';
+    const conditions = [];
+    const params = [];
+
+    if (nidn) {
+      params.push(nidn);
+      conditions.push(`nidn = $${params.length}`);
     }
 
-    const query = `
-      SELECT
-        m.id_modul,
-        m.id_dosen,
-        d.nama_dosen,
-        m.judul_modul,
-        m.deskripsi,
-        m.nama_file,
-        m.file_path,
-        m.ukuran_file,
-        m.created_at,
-        m.updated_at
-      FROM modul m
-      JOIN dosen d ON d.id_dosen = m.id_dosen
-      ${whereClause}
-      ORDER BY m.id_modul ASC
-    `;
+    if (search) {
+      params.push(`%${search}%`);
+      const idx = params.length;
+      conditions.push(
+        `(judul_modul ILIKE $${idx} OR deskripsi ILIKE $${idx} OR nama_dosen ILIKE $${idx} OR nama_file ILIKE $${idx})`
+      );
+    }
 
-    const result = await pool.query(query, values);
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const result = await pool.query(
+      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
+              jumlah_challenge, created_at, updated_at
+       FROM v_daftar_modul
+       ${whereClause}
+       ORDER BY id_modul DESC`,
+      params
+    );
 
     return res.status(200).json({
       status: 'success',
-      total: result.rows.length,
       data: result.rows,
     });
   } catch (err) {
     console.error('getAllModuls error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat daftar modul.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil daftar modul pembelajaran IBD.',
+      message: mapped.message,
     });
   }
 };
 
-// GET /api/moduls/:id (Detail Modul)
+// GET /api/moduls/:id
 const getModulById = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const query = `
-      SELECT
-        m.id_modul,
-        m.id_dosen,
-        d.nama_dosen,
-        m.judul_modul,
-        m.deskripsi,
-        m.nama_file,
-        m.file_path,
-        m.ukuran_file,
-        m.created_at,
-        m.updated_at
-      FROM modul m
-      JOIN dosen d ON d.id_dosen = m.id_dosen
-      WHERE m.id_modul = $1
-    `;
+  const modulId = parsePositiveInt(req.params.id);
+  if (!modulId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID modul tidak valid.',
+    });
+  }
 
-    const result = await pool.query(query, [id]);
+  try {
+    const result = await pool.query(
+      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
+              jumlah_challenge, created_at, updated_at
+       FROM v_daftar_modul
+       WHERE id_modul = $1`,
+      [modulId]
+    );
+
     if (result.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
-        message: 'Modul pembelajaran tidak ditemukan.',
+        message: 'Modul tidak ditemukan.',
       });
     }
 
@@ -102,242 +146,331 @@ const getModulById = async (req, res) => {
     });
   } catch (err) {
     console.error('getModulById error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memuat detail modul.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengambil detail modul.',
+      message: mapped.message,
     });
   }
 };
 
-// GET /api/moduls/:id/download (REQ-18 Unduh Byte Stream PDF ke Local File Storage)
-const downloadModulPdf = async (req, res) => {
+// GET /api/moduls/:id/download
+const downloadModul = async (req, res) => {
+  const modulId = parsePositiveInt(req.params.id);
+  if (!modulId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID modul tidak valid.',
+    });
+  }
+
   try {
-    const { id } = req.params;
     const result = await pool.query(
-      'SELECT id_modul, nama_file, file_path, ukuran_file FROM modul WHERE id_modul = $1',
-      [id]
+      `SELECT id_modul, nama_file, file_path
+       FROM v_daftar_modul
+       WHERE id_modul = $1`,
+      [modulId]
     );
 
     if (result.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
-        message: 'Modul pembelajaran tidak ditemukan.',
+        message: 'Modul tidak ditemukan.',
       });
     }
 
     const modul = result.rows[0];
-    const absolutePath = path.join(__dirname, '../../', modul.file_path);
+    const absPath = resolveSafeUploadPath(modul.file_path);
 
-    if (!fs.existsSync(absolutePath)) {
+    if (!absPath || !fs.existsSync(absPath)) {
       return res.status(404).json({
         status: 'error',
-        message: 'Berkas fisik PDF modul tidak ditemukan di peladen.',
+        message: 'File PDF modul tidak ditemukan di server.',
       });
     }
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Length', modul.ukuran_file);
-    return res.download(absolutePath, modul.nama_file);
+    return res.download(absPath, modul.nama_file, (err) => {
+      if (err && !res.headersSent) {
+        console.error('downloadModul stream error:', err);
+        return res.status(500).json({
+          status: 'error',
+          message: 'Gagal mengunduh file modul.',
+        });
+      }
+    });
   } catch (err) {
-    console.error('downloadModulPdf error:', err);
-    return res.status(500).json({
+    console.error('downloadModul error:', err);
+    const mapped = mapPgError(err, 'Gagal mengunduh modul.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal mengunduh berkas modul PDF.',
+      message: mapped.message,
     });
   }
 };
 
-// POST /api/moduls (REQ-15 Create Modul oleh Dosen)
+// POST /api/moduls (multipart/form-data)
 const createModul = async (req, res) => {
-  const uploadedRelativePath = req.file ? `uploads/modul/${req.file.filename}` : null;
+  const uploadedFile = req.file;
 
   try {
-    const { judul_modul, deskripsi } = req.body;
+    const body = req.body || {};
+    const judulClean = typeof body.judul_modul === 'string' ? body.judul_modul.trim() : '';
+    const deskripsiClean = typeof body.deskripsi === 'string' ? body.deskripsi.trim() : '';
 
-    if (!req.file) {
+    if (!judulClean || judulClean.length > 100) {
+      safeUnlink(uploadedFile?.path);
       return res.status(400).json({
         status: 'error',
-        message: 'Berkas dokumen modul (.pdf) wajib diunggah.',
+        message: 'Judul modul wajib diisi (maksimal 100 karakter).',
       });
     }
 
-    if (!judul_modul || judul_modul.trim().length < 5 || judul_modul.trim().length > 150) {
-      await deletePhysicalFile(uploadedRelativePath);
+    if (!deskripsiClean) {
+      safeUnlink(uploadedFile?.path);
       return res.status(400).json({
         status: 'error',
-        message: 'Judul modul wajib diisi (5 hingga 150 karakter).',
+        message: 'Deskripsi modul wajib diisi.',
       });
     }
 
-    if (!deskripsi || deskripsi.trim().length < 10 || deskripsi.trim().length > 2000) {
-      await deletePhysicalFile(uploadedRelativePath);
+    if (!uploadedFile) {
       return res.status(400).json({
         status: 'error',
-        message: 'Deskripsi modul wajib diisi (10 hingga 2.000 karakter).',
+        message: 'File PDF modul wajib diunggah.',
       });
     }
 
-    const dosenId = await getDosenIdByAkun(req.user.id_akun);
-    if (!dosenId) {
-      await deletePhysicalFile(uploadedRelativePath);
+    if (!isValidPdfFile(uploadedFile.path)) {
+      safeUnlink(uploadedFile.path);
+      return res.status(400).json({
+        status: 'error',
+        message: 'Isi file bukan dokumen PDF yang valid.',
+      });
+    }
+
+    // Ambil NIDN terbaru dari VIEW (aman jika NIDN dosen pernah diedit Admin)
+    const dosenNidn = await getDosenNidn(req.user.id_akun);
+    if (!dosenNidn) {
+      safeUnlink(uploadedFile.path);
       return res.status(403).json({
         status: 'error',
-        message: 'Profil dosen pengunggah tidak valid.',
+        message: 'Data dosen pembuat modul tidak ditemukan.',
       });
     }
 
-    const insertQuery = `
-      INSERT INTO modul (id_dosen, judul_modul, deskripsi, nama_file, file_path, ukuran_file)
-      VALUES ($1, $2, $3, $4, $5, $6)
-      RETURNING *
-    `;
+    const namaFileClean = sanitizePdfDisplayName(uploadedFile.originalname);
+    const relativeFilePath = buildRelativeFilePath(uploadedFile.filename);
 
-    const result = await pool.query(insertQuery, [
-      dosenId,
-      judul_modul.trim(),
-      deskripsi.trim(),
-      req.file.originalname,
-      uploadedRelativePath,
-      req.file.size,
-    ]);
+    const spResult = await pool.query(
+      'CALL sp_tambah_modul($1, $2, $3, $4, $5, NULL)',
+      [dosenNidn, judulClean, deskripsiClean, namaFileClean, relativeFilePath]
+    );
+
+    const newModulId = spResult.rows[0]?.p_id_modul;
+    const createdRes = await pool.query(
+      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
+              jumlah_challenge, created_at, updated_at
+       FROM v_daftar_modul
+       WHERE id_modul = $1`,
+      [newModulId]
+    );
 
     return res.status(201).json({
       status: 'success',
-      message: 'Modul pembelajaran IBD berhasil diunggah.',
-      data: result.rows[0],
+      message: 'Modul berhasil ditambahkan.',
+      data: createdRes.rows[0] || { id_modul: newModulId },
     });
   } catch (err) {
-    await deletePhysicalFile(uploadedRelativePath);
+    safeUnlink(uploadedFile?.path);
     console.error('createModul error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal menambahkan modul.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal menyimpan modul pembelajaran.',
+      message: mapped.message,
     });
   }
 };
 
-// PUT /api/moduls/:id (REQ-16 Update Modul oleh Dosen Pemilik)
+// PUT /api/moduls/:id (multipart/form-data atau JSON jika tanpa ganti file)
 const updateModul = async (req, res) => {
-  const newUploadedPath = req.file ? `uploads/modul/${req.file.filename}` : null;
+  const uploadedFile = req.file;
+  const modulId = parsePositiveInt(req.params.id);
+
+  if (!modulId) {
+    safeUnlink(uploadedFile?.path);
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID modul tidak valid.',
+    });
+  }
 
   try {
-    const { id } = req.params;
-    const { judul_modul, deskripsi } = req.body;
+    const existingRes = await pool.query(
+      `SELECT id_modul, nidn, file_path
+       FROM v_daftar_modul
+       WHERE id_modul = $1`,
+      [modulId]
+    );
 
-    const existingRes = await pool.query('SELECT * FROM modul WHERE id_modul = $1', [id]);
     if (existingRes.rows.length === 0) {
-      await deletePhysicalFile(newUploadedPath);
+      safeUnlink(uploadedFile?.path);
       return res.status(404).json({
         status: 'error',
-        message: 'Modul pembelajaran tidak ditemukan.',
+        message: 'Modul tidak ditemukan.',
       });
     }
 
-    const existingModul = existingRes.rows[0];
-    const dosenId = await getDosenIdByAkun(req.user.id_akun);
+    const existing = existingRes.rows[0];
 
-    if (existingModul.id_dosen !== dosenId) {
-      await deletePhysicalFile(newUploadedPath);
-      return res.status(403).json({
-        status: 'error',
-        message: 'Anda hanya dapat mengubah modul yang Anda unggah sendiri.',
-      });
+    if (req.user.role === 'DOSEN') {
+      const dosenNidn = await getDosenNidn(req.user.id_akun);
+      if (!dosenNidn || dosenNidn !== existing.nidn) {
+        safeUnlink(uploadedFile?.path);
+        return res.status(403).json({
+          status: 'error',
+          message: 'Anda hanya dapat mengubah modul milik Anda sendiri.',
+        });
+      }
     }
 
-    const updatedJudul = judul_modul !== undefined ? judul_modul.trim() : existingModul.judul_modul;
-    const updatedDeskripsi = deskripsi !== undefined ? deskripsi.trim() : existingModul.deskripsi;
+    const body = req.body || {};
 
-    if (updatedJudul.length < 5 || updatedJudul.length > 150) {
-      await deletePhysicalFile(newUploadedPath);
-      return res.status(400).json({
-        status: 'error',
-        message: 'Judul modul harus terdiri atas 5 hingga 150 karakter.',
-      });
+    let judulClean = null;
+    if (body.judul_modul !== undefined && body.judul_modul !== null) {
+      if (typeof body.judul_modul !== 'string' || body.judul_modul.trim() === '') {
+        safeUnlink(uploadedFile?.path);
+        return res.status(400).json({
+          status: 'error',
+          message: 'Judul modul tidak boleh kosong.',
+        });
+      }
+      const trimmed = body.judul_modul.trim();
+      if (trimmed.length > 100) {
+        safeUnlink(uploadedFile?.path);
+        return res.status(400).json({
+          status: 'error',
+          message: 'Judul modul maksimal 100 karakter.',
+        });
+      }
+      judulClean = trimmed;
     }
 
-    if (updatedDeskripsi.length < 10 || updatedDeskripsi.length > 2000) {
-      await deletePhysicalFile(newUploadedPath);
-      return res.status(400).json({
-        status: 'error',
-        message: 'Deskripsi modul harus terdiri atas 10 hingga 2.000 karakter.',
-      });
+    let deskripsiClean = null;
+    if (body.deskripsi !== undefined && body.deskripsi !== null) {
+      if (typeof body.deskripsi !== 'string' || body.deskripsi.trim() === '') {
+        safeUnlink(uploadedFile?.path);
+        return res.status(400).json({
+          status: 'error',
+          message: 'Deskripsi modul tidak boleh kosong.',
+        });
+      }
+      deskripsiClean = body.deskripsi.trim();
     }
 
-    const updatedNamaFile = req.file ? req.file.originalname : existingModul.nama_file;
-    const updatedFilePath = req.file ? newUploadedPath : existingModul.file_path;
-    const updatedUkuranFile = req.file ? req.file.size : existingModul.ukuran_file;
+    let namaFileBaru = null;
+    let relativeFilePathBaru = null;
 
-    const updateQuery = `
-      UPDATE modul
-      SET judul_modul = $1, deskripsi = $2, nama_file = $3, file_path = $4, ukuran_file = $5
-      WHERE id_modul = $6
-      RETURNING *
-    `;
+    if (uploadedFile) {
+      if (!isValidPdfFile(uploadedFile.path)) {
+        safeUnlink(uploadedFile.path);
+        return res.status(400).json({
+          status: 'error',
+          message: 'Isi file bukan dokumen PDF yang valid.',
+        });
+      }
+      namaFileBaru = sanitizePdfDisplayName(uploadedFile.originalname);
+      relativeFilePathBaru = buildRelativeFilePath(uploadedFile.filename);
+    }
 
-    const result = await pool.query(updateQuery, [
-      updatedJudul,
-      updatedDeskripsi,
-      updatedNamaFile,
-      updatedFilePath,
-      updatedUkuranFile,
-      id,
+    await pool.query('CALL sp_ubah_modul($1, $2, $3, $4, $5)', [
+      modulId,
+      judulClean,
+      deskripsiClean,
+      namaFileBaru,
+      relativeFilePathBaru,
     ]);
 
-    // Jika file PDF diganti baru, hapus file lama dari server
-    if (req.file && existingModul.file_path !== newUploadedPath) {
-      await deletePhysicalFile(existingModul.file_path);
+    // Hapus file fisik lama hanya setelah SP sukses memperbarui database
+    if (relativeFilePathBaru && relativeFilePathBaru !== existing.file_path) {
+      safeUnlink(resolveSafeUploadPath(existing.file_path));
     }
+
+    const updatedRes = await pool.query(
+      `SELECT id_modul, nidn, nama_dosen, judul_modul, deskripsi, nama_file, file_path,
+              jumlah_challenge, created_at, updated_at
+       FROM v_daftar_modul
+       WHERE id_modul = $1`,
+      [modulId]
+    );
 
     return res.status(200).json({
       status: 'success',
-      message: 'Modul pembelajaran IBD berhasil diperbarui.',
-      data: result.rows[0],
+      message: 'Modul berhasil diperbarui.',
+      data: updatedRes.rows[0],
     });
   } catch (err) {
-    await deletePhysicalFile(newUploadedPath);
+    safeUnlink(uploadedFile?.path);
     console.error('updateModul error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal memperbarui modul.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal memperbarui modul pembelajaran.',
+      message: mapped.message,
     });
   }
 };
 
-// DELETE /api/moduls/:id (REQ-17 Delete Modul oleh Dosen Pemilik)
+// DELETE /api/moduls/:id
 const deleteModul = async (req, res) => {
-  try {
-    const { id } = req.params;
+  const modulId = parsePositiveInt(req.params.id);
+  if (!modulId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'ID modul tidak valid.',
+    });
+  }
 
-    const existingRes = await pool.query('SELECT * FROM modul WHERE id_modul = $1', [id]);
+  try {
+    const existingRes = await pool.query(
+      `SELECT id_modul, nidn, file_path
+       FROM v_daftar_modul
+       WHERE id_modul = $1`,
+      [modulId]
+    );
+
     if (existingRes.rows.length === 0) {
       return res.status(404).json({
         status: 'error',
-        message: 'Modul pembelajaran tidak ditemukan.',
+        message: 'Modul tidak ditemukan.',
       });
     }
 
-    const existingModul = existingRes.rows[0];
-    const dosenId = await getDosenIdByAkun(req.user.id_akun);
+    const existing = existingRes.rows[0];
 
-    if (existingModul.id_dosen !== dosenId) {
-      return res.status(403).json({
-        status: 'error',
-        message: 'Anda hanya dapat menghapus modul yang Anda unggah sendiri.',
-      });
+    if (req.user.role === 'DOSEN') {
+      const dosenNidn = await getDosenNidn(req.user.id_akun);
+      if (!dosenNidn || dosenNidn !== existing.nidn) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'Anda hanya dapat menghapus modul milik Anda sendiri.',
+        });
+      }
     }
 
-    await pool.query('DELETE FROM modul WHERE id_modul = $1', [id]);
-    await deletePhysicalFile(existingModul.file_path);
+    const spResult = await pool.query('CALL sp_hapus_modul($1, NULL)', [modulId]);
+    const filePathLama = spResult.rows[0]?.p_file_path_lama || existing.file_path;
+
+    safeUnlink(resolveSafeUploadPath(filePathLama));
 
     return res.status(200).json({
       status: 'success',
-      message: 'Modul pembelajaran berhasil dihapus.',
+      message: 'Modul berhasil dihapus.',
     });
   } catch (err) {
     console.error('deleteModul error:', err);
-    return res.status(500).json({
+    const mapped = mapPgError(err, 'Gagal menghapus modul.');
+    return res.status(mapped.status).json({
       status: 'error',
-      message: 'Gagal menghapus modul pembelajaran.',
+      message: mapped.message,
     });
   }
 };
@@ -345,7 +478,7 @@ const deleteModul = async (req, res) => {
 module.exports = {
   getAllModuls,
   getModulById,
-  downloadModulPdf,
+  downloadModul,
   createModul,
   updateModul,
   deleteModul,

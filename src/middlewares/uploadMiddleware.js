@@ -1,72 +1,76 @@
-const multer = require('multer');
-const path = require('path');
+const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
 
-const uploadDir = path.join(__dirname, '../../uploads/modul');
-fs.mkdirSync(uploadDir, { recursive: true });
+const UPLOAD_DIR = path.resolve(__dirname, '../../uploads');
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+// Pastikan folder uploads/ selalu ada saat server dijalankan
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, uploadDir);
+    cb(null, UPLOAD_DIR);
   },
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const baseName = path
-      .basename(file.originalname, ext)
-      .replace(/[^a-zA-Z0-9_-]/g, '_')
-      .substring(0, 80);
-    cb(null, `${Date.now()}-${baseName}${ext}`);
+    // Format contoh: modul-1766700000000-a1b2c3d4.pdf (~39 char, aman di VARCHAR(150))
+    const uniqueSuffix = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+    cb(null, `modul-${uniqueSuffix}.pdf`);
   },
 });
 
 const fileFilter = (req, file, cb) => {
-  const isPdfMime = file.mimetype === 'application/pdf';
-  const isPdfExt = path.extname(file.originalname).toLowerCase() === '.pdf';
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const allowedMimes = ['application/pdf', 'application/octet-stream'];
 
-  if (isPdfMime && isPdfExt) {
-    cb(null, true);
-  } else {
-    cb(new Error('INVALID_FILE_TYPE'), false);
+  if (ext !== '.pdf' || !allowedMimes.includes(file.mimetype)) {
+    const err = new Error('Hanya file PDF (.pdf) yang diperbolehkan.');
+    err.status = 400;
+    return cb(err, false);
   }
+
+  return cb(null, true);
 };
 
-const upload = multer({
+const multerUpload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 10 * 1024 * 1024, // Maksimal 10 MB (10.485.760 byte)
+    fileSize: MAX_FILE_SIZE_BYTES,
   },
 });
 
-// Wrapper untuk menangani error Multer secara terstruktur (HTTP 400)
-const handlePdfUpload = (req, res, next) => {
-  upload.single('file_modul')(req, res, (err) => {
+// Wrapper middleware agar sesuai dengan { upload } di modulRoutes.js
+// dan otomatis mengembalikan error JSON 400 jika upload gagal
+const upload = (req, res, next) => {
+  multerUpload.single('file')(req, res, (err) => {
+    if (!err) return next();
+
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
         return res.status(400).json({
           status: 'error',
-          message: 'Ukuran berkas PDF melebihi batas maksimal 10 MB.',
+          message: 'Ukuran file PDF maksimal 10 MB.',
+        });
+      }
+      if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Field upload tidak sesuai. Gunakan key "file" untuk mengunggah PDF.',
         });
       }
       return res.status(400).json({
         status: 'error',
-        message: `Gagal mengunggah berkas: ${err.message}`,
+        message: err.message || 'Terjadi kesalahan saat mengunggah file.',
       });
     }
-    if (err) {
-      if (err.message === 'INVALID_FILE_TYPE') {
-        return res.status(400).json({
-          status: 'error',
-          message: 'Format berkas tidak valid. Hanya dokumen PDF (.pdf) yang diperbolehkan.',
-        });
-      }
-      return res.status(500).json({
-        status: 'error',
-        message: 'Terjadi kesalahan saat memproses unggahan berkas.',
-      });
-    }
-    next();
+
+    return res.status(err.status || 400).json({
+      status: 'error',
+      message: err.message || 'File yang diunggah tidak valid.',
+    });
   });
 };
 
-module.exports = { handlePdfUpload };
+module.exports = { upload };
